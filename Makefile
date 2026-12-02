@@ -26,3 +26,7 @@ stop:
 
 test:           ## hermetic unit tests (no mic, no audio)
 	cd $(REPO) && $(PY) -m unittest tests.test_voice_units -v
+
+install:        ## install/refresh the systemd user unit from deploy/
+	cp deploy/pudgy-voice.service ~/.config/systemd/user/pudgy-voice.service
+	systemctl --user daemon-reload

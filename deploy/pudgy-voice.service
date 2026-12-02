@@ -1,0 +1,20 @@
+[Unit]
+Description=Pudgy local voice loop (EMEET M1A speakerphone)
+Documentation=file:///home/jeremy/.openclaw/workspace-pudgy-speaker/README.md
+After=sound.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/jeremy/.openclaw/workspace-pudgy-speaker
+Environment=PATH=/home/jeremy/.local/bin:/home/jeremy/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PUDGY_AGENT_SESSION=agent:main:voice
+ExecStart=/usr/bin/python3 -u /home/jeremy/.openclaw/workspace-pudgy-speaker/pudgy_voice.py run
+Restart=always
+RestartSec=3
+# Keep the log append-only across restarts (append:, not truncate)
+StandardOutput=append:/home/jeremy/.openclaw/workspace-pudgy-speaker/state/voice/run.out
+StandardError=append:/home/jeremy/.openclaw/workspace-pudgy-speaker/state/voice/run.out
+
+[Install]
+WantedBy=default.target
