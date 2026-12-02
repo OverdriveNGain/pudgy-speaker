@@ -11,7 +11,7 @@ mic (always on) ──► MicBuffer thread (rolling 45 s buffer, absolute offset
                      ├─ level gate → speech segment cut on 0.35 s silence
                      │      └─ whisper base.en (greedy, fast) → is_wake()
                      │              └─ hit ⇒ ascending chime + command capture
-                     └─ command → `openclaw agent` → reply → piper TTS
+                     └─ command → ack chime ∥ `openclaw agent` → reply → piper TTS
                                      └─ needs_followup()? ⇒ 4 s window
 ```
 
@@ -76,6 +76,9 @@ arrives mid-transcription is still recoverable as the command (this was the
 - `down` 0.58 s descending (1568 then 1046 Hz) - a listening window closed with nobody talking
 - `ack` 1.0 s, first note of `up` twice with no pitch change - replaces the old spoken fillers
   ("Okay, hold on") before every reply, follow-up rounds included. Filler wavs were deleted 2026-12-02.
+  Since 2026-12-02 the ack plays **concurrently** with the `openclaw agent` call
+  (`ask_with_ack()`), so it costs no reply latency, and both are joined before any
+  TTS starts - the ack is always heard first, and it never overlaps mic capture.
 
 **Wake detection.** A speech segment ends after `SEG_END_SILENCE` of silence
 (or 8 s max, or 3 s of trailing silence in the follow-up path). It is
@@ -108,8 +111,9 @@ that invites another turn reopens the window.
 | Constant | Default | What it does |
 |---|---|---|
 | `SILENCE_RMS` | `0.012` (~ −38 dBFS) | level gate for "this is speech" |
-| `SEG_END_SILENCE` | `0.35` s | silence that ends a speech segment (was 0.55) |
-| `CMD_END_SILENCE` | `2.0` s | silence that ends a captured command |
+| `SEG_END_SILENCE` | `0.35` s | silence that ends a speech segment (was 0.55). Both silence constants are compared against a counter that grows in 0.125 s `CHUNK` steps, so the *effective* cut is the first multiple of 0.125 at or above the value: 0.35 and 0.30 both cut at 0.375 s, 0.25 cuts at 0.250 s |
+| `CMD_END_SILENCE` | `1.2` s | silence that ends a captured command (was 2.0; the endpoint guard re-opens it) |
+| `CMD_END_SILENCE_MAX` | `2.8` s | hard cap when the transcript dangles (`needs_more_speech`) — one re-decode, then accept |
 | `FOLLOWUP_WINDOW` | `4.0` s | time to start a follow-up turn |
 | `CHIME_VOLUME` | `0.6` (−4.5 dB) | chime playback volume |
 | `WAKE_MODEL_NAME` | `tiny.en` | model used for the wake check (fast). Command transcripts stay on `base.en` |
@@ -145,9 +149,36 @@ inline anywhere). Low peak ⇒ wrong card or muted mic.
 
 **Chime late**
 
-`warm` the model at startup (already done in `run()`); whisper is loaded once,
-`base.en` int8 on CPU, ~0.65 s per check. Long segments delay the chime —
+Both whisper models are warmed at startup (`tiny.en` for the wake check, `base.en`
+for commands — warming only the default used to leave the first wake paying a cold
+`base.en` load). Whisper is int8 on CPU: `tiny.en` ≈0.3 s, `base.en` ≈0.65 s per
+check when the box is idle. Long segments delay the chime —
 `SEG_END_SILENCE` trades latency for completeness; it went 0.55 -> 0.35 on 2026-12-02 to shorten the wait before the wake chime.
+
+**Per-turn timing line (2026-12-02)**
+
+Every completed round writes one line to `state/voice/listen.log`:
+
+```
+timing: close=0.38 wake=0.31 chime=1.30 cmd=1.75 cmd_dec=0.62 ack=1.00 agent=2.40 overlap=1.00 tts=0.55 play=3.10
+```
+
+| Field | Meaning |
+|---|---|
+| `close` | silence waited after the last voiced chunk before the wake segment closed (≈ `SEG_END_SILENCE`) |
+| `wake` | `tiny.en` decode of the wake segment |
+| `chime` | ascending chime playback (wake confirmed) |
+| `cmd` | command capture wall time, from the end of the chime to the gate closing (includes the trailing silence) |
+| `cmd_dec` | `base.en` decode(s) inside that capture (2 decodes when the endpoint guard fires) |
+| `ack` | ack chime playback |
+| `agent` | `openclaw agent` call |
+| `overlap` | the part of `ack`/`agent` that ran concurrently — the latency this bought |
+| `tts` | piper render (sentence-by-sentence) up to the first audio |
+| `play` | reply playback |
+
+Gap 1 (wake phrase → chime) ≈ `close + wake`. Gap 2 (you stop talking → reply
+audio) ≈ `cmd + max(ack, agent) + tts` — with `cmd` dominated by the trailing
+silence inside `CMD_END_SILENCE` and `agent` varying by model.
 
 **Follow-up window never opens / always opens**
 
