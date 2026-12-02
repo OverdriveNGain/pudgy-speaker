@@ -12,11 +12,17 @@ import array
 import os
 import sys
 import time
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pudgy_voice as pv  # noqa: E402
+
+# Tests must not write into the live listen.log (they did once, and the
+# "mic: arecord exited" lines from test fakes looked like a real mic failure).
+_TEST_LOG = tempfile.NamedTemporaryFile(delete=False, suffix=".log").name
+pv.LOG = _TEST_LOG
 
 
 class FakeStdout:
