@@ -46,8 +46,9 @@ LOG = os.path.join(STATE, "listen.log")
 FILLER_DIR = os.path.join(STATE, "filler")
 CHIME_UP = os.path.join(STATE, "chime-up.wav")
 CHIME_DOWN = os.path.join(STATE, "chime-down.wav")
+CHIME_ACK = os.path.join(STATE, "chime-ack.wav")
 CHIME = CHIME_UP            # legacy alias: the wake chime is the ascending one
-CHIME_VER = "v4-updown"     # bump whenever a chime recipe changes
+CHIME_VER = "v5-ack"     # bump whenever a chime recipe changes
 CHIME_VOLUME = 0.6          # -4.5 dB, Jeremy 2026-12-02: 20% perceived quieter
 CARD = "hw:1,0"
 RATE = 16000
@@ -80,15 +81,13 @@ def is_wake(text: str) -> bool:
         if len(w) >= 4 and difflib.SequenceMatcher(None, w, "pudge").ratio() >= 0.66:
             return True
     return False
-FILLERS = ("Okay, hold on.", "Okay, give me a sec.", "Got it, one moment.",
-           "Okay, one sec.")
 AGENT_KEY = os.environ.get("PUDGY_AGENT_SESSION", "agent:main:voice")
 
 SILENCE_RMS = 0.012     # ~ -38 dBFS
 CMD_MIN_SPEECH = 0.35   # seconds of speech before a command counts
 CMD_MAX = 12.0
 CMD_END_SILENCE = 2.0
-SEG_END_SILENCE = 0.55   # silence that ends a speech segment
+SEG_END_SILENCE = 0.35   # silence that ends a speech segment (was 0.55)
 FOLLOWUP_WINDOW = 4.0    # Jeremy 2026-12-02: 4s to start a follow-up turn
 WAKE_COOLDOWN = 2.0
 SENTENCE_GAP = 0.30      # silence between spoken sentences (Jeremy 2026-12-02)
@@ -208,7 +207,7 @@ def play(path: str, volume: float = 1.0, raw: bool = True) -> int:
     """Play a wav/mp3 on the M1A. Returns the ffmpeg/aplay exit code.
 
     Note: very short clips can be swallowed by the hw: device because the
-    buffer is not drained before close, so short sounds (chime/fillers) are
+    buffer is not drained before close, so short sounds (chimes) are
     rendered at 48k stereo and played with aplay, which drains properly.
 
     raw=False forces the ffmpeg -> alsa path instead (used by the chime; Jeremy
@@ -237,17 +236,18 @@ def play(path: str, volume: float = 1.0, raw: bool = True) -> int:
 def ensure_chime(direction: str = "up") -> str:
     """Render (once) and return the wake/reply chimes as 48k stereo wavs.
 
-    up   = ascending double ding (1046 then 1568 Hz): wake confirmed, and the
-           opening of every follow-up listening window.
-    down = short descending pair (1568 then 1046 Hz, about 0.6s): the listening
-           window closed with nobody talking, i.e. the request was cancelled.
+    up   = ascending double ding (1046 then 1568 Hz, 1.3s): wake confirmed.
+    down = short descending pair (1568 then 1046 Hz, 0.58s): a listening window
+           closed with nobody talking, i.e. the request was cancelled.
+    ack  = first note of `up` (1046 Hz) played twice, no pitch change: replaces
+           the old spoken fillers ("Okay, hold on") before every reply.
 
     Jeremy 2026-12-02: chime playback is 20% quieter (CHIME_VOLUME, -4.5 dB) and
     the descending tone marks a cancelled request, not the end of a captured
-    prompt (the spoken filler covers that). Bump CHIME_VER when a recipe changes
+    prompt, and the ack chime replaced the spoken fillers entirely (2026-12-02). Bump CHIME_VER when a recipe changes
     so the cached wav regenerates.
     """
-    path = CHIME_DOWN if direction == "down" else CHIME_UP
+    path = {"down": CHIME_DOWN, "ack": CHIME_ACK}.get(direction, CHIME_UP)
     ver_file = path + ".version"
     need = True
     try:
@@ -270,7 +270,21 @@ def ensure_chime(direction: str = "up") -> str:
                 need = True
     if need:
         os.makedirs(STATE, exist_ok=True)
-        if direction == "down":
+        if direction == "ack":
+            # First note of the ascending chime (1046 Hz) played twice, no pitch
+            # change, same 0.70s spacing as the chime's own notes.
+            cmd = (
+                'ffmpeg -hide_banner -loglevel error '
+                '-f lavfi -i "sine=frequency=1046:duration=0.18" '
+                '-f lavfi -i "anullsrc=r=48000:cl=stereo" '
+                '-filter_complex "[0]volume=6.0,asplit=2[a][b];'
+                '[a]adelay=0|0[aa];[b]adelay=700|700[bb];'
+                '[aa][bb]amix=inputs=2:duration=longest:dropout_transition=0,'
+                'volume=1.4,apad=pad_dur=0.15[aout]" '
+                '-map "[aout]" -t 1.0 -ar 48000 -ac 2 -c:a pcm_s16le '
+                f'-y {path}'
+            )
+        elif direction == "down":
             cmd = (
                 'ffmpeg -hide_banner -loglevel error '
                 '-f lavfi -i "sine=frequency=1568:duration=0.16" '
@@ -429,19 +443,6 @@ def speak(text: str) -> None:
             os.unlink(p)
         except OSError:
             pass
-
-
-def ensure_fillers() -> list[str]:
-    """Pre-render the ack lines once so they play instantly (local piper)."""
-    os.makedirs(FILLER_DIR, exist_ok=True)
-    paths = []
-    for i, line in enumerate(FILLERS):
-        path = os.path.join(FILLER_DIR, f"filler-{i}.wav")
-        if not os.path.exists(path) and not piper_wav(line, path):
-            log(f"filler render failed: {line!r}")
-            continue
-        paths.append(path)
-    return paths
 
 
 def ask_agent(text: str, timeout: float = 180.0) -> str:
@@ -653,12 +654,11 @@ def run(seconds: float | None = None, once: bool = False) -> int:
     the words spoken while whisper was still decoding, and each segment is cut
     from absolute offsets so segments can no longer overlap or double-report.
     """
-    fillers = ensure_fillers()
     ensure_chime()
     _whisper()   # warm the model so the first real utterance is not slow
     proc = open_mic()
     mic = MicBuffer(proc).start()
-    log(f"run: started (agent={AGENT_KEY}, fillers={len(fillers)})")
+    log(f"run: started (agent={AGENT_KEY})")
     last_wake = 0.0
     idle_peak = 0.0
     t0 = time.time()
@@ -737,8 +737,7 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                 while turn:
                     round_no += 1
                     tag = "" if round_no == 1 else f" [{round_no}]"
-                    if fillers:
-                        play(random.choice(fillers), raw=False)
+                    chime("ack")
                     reply = ask_agent(turn)
                     log(f"reply{tag}: {reply[:160]!r}")
                     if reply:

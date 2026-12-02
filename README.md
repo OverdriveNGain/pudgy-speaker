@@ -8,7 +8,7 @@ machine; wake detection, command transcription and normal TTS are local.
 ```
 mic (always on) ──► MicBuffer thread (rolling 45 s buffer, absolute offsets)
                      │
-                     ├─ level gate → speech segment cut on 0.55 s silence
+                     ├─ level gate → speech segment cut on 0.35 s silence
                      │      └─ whisper base.en (greedy, fast) → is_wake()
                      │              └─ hit ⇒ ascending chime + command capture
                      └─ command → `openclaw agent` → reply → piper TTS
@@ -71,6 +71,12 @@ blocks the mic while whisper decodes, a chime plays, or TTS speaks. Speech that
 arrives mid-transcription is still recoverable as the command (this was the
 "command: speech=0.0s" bug class).
 
+**Chimes.** Three tones, all 1046 Hz family, played at `CHIME_VOLUME` (0.6):
+- `up` 1.3 s ascending (1046 then 1568 Hz) - wake confirmed
+- `down` 0.58 s descending (1568 then 1046 Hz) - a listening window closed with nobody talking
+- `ack` 1.0 s, first note of `up` twice with no pitch change - replaces the old spoken fillers
+  ("Okay, hold on") before every reply, follow-up rounds included. Filler wavs were deleted 2026-12-02.
+
 **Wake detection.** A speech segment ends after `SEG_END_SILENCE` of silence
 (or 8 s max, or 3 s of trailing silence in the follow-up path). It is
 transcribed with whisper `base.en`, greedy decode, **no VAD pass** (`fast=True`)
@@ -102,7 +108,7 @@ that invites another turn reopens the window.
 | Constant | Default | What it does |
 |---|---|---|
 | `SILENCE_RMS` | `0.012` (~ −38 dBFS) | level gate for "this is speech" |
-| `SEG_END_SILENCE` | `0.55` s | silence that ends a speech segment |
+| `SEG_END_SILENCE` | `0.35` s | silence that ends a speech segment (was 0.55) |
 | `CMD_END_SILENCE` | `2.0` s | silence that ends a captured command |
 | `FOLLOWUP_WINDOW` | `4.0` s | time to start a follow-up turn |
 | `CHIME_VOLUME` | `0.6` (−4.5 dB) | chime playback volume |
@@ -139,7 +145,7 @@ inline anywhere). Low peak ⇒ wrong card or muted mic.
 
 `warm` the model at startup (already done in `run()`); whisper is loaded once,
 `base.en` int8 on CPU, ~0.65 s per check. Long segments delay the chime —
-`SEG_END_SILENCE` trades latency for completeness.
+`SEG_END_SILENCE` trades latency for completeness; it went 0.55 -> 0.35 on 2026-12-02 to shorten the wait before the wake chime.
 
 **Follow-up window never opens / always opens**
 

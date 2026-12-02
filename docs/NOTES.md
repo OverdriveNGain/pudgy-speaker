@@ -9,7 +9,7 @@
   confirmed, and also opens every follow-up listening window. Descending
   (1568 → 1046 Hz, ~0.6 s) = the window closed with nobody talking, i.e. the
   request was cancelled. The descending tone deliberately does *not* mark the
-  end of a captured command — the spoken filler covers that.
+  end of a captured command; the ack chime covers the old spoken filler role.
 - **4 s follow-up window** (`FOLLOWUP_WINDOW`). After each reply the loop asks
   `needs_followup(reply)`; if true, chime up and listen up to 4 s for the next
   turn. Nothing said ⇒ chime down, turn ends.
@@ -39,3 +39,9 @@
   nohup` launch, so it survives crashes and reboots.
 - `nest_say` still lives in the main OpenClaw workspace; that import is the one
   cross-repo dependency (see README).
+
+## 2026-12-02 (later)
+- `SEG_END_SILENCE` 0.55 -> 0.35 s to shorten the silence before the wake chime (Jeremy: 1b, 3a).
+- Spoken fillers removed entirely; a new `ack` chime (1046 Hz twice, no pitch change, same 0.70 s
+  spacing as the chime notes) plays before every reply, follow-up rounds included.
+- Filler wav directory deleted. `CHIME_VER` bumped to v5-ack so cached tones re-render.
