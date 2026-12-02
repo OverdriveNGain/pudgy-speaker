@@ -1,0 +1,206 @@
+"""Hermetic unit tests: no mic, no audio device, no network.
+
+Covers the two pieces of logic that are easy to break and hard to notice:
+  * needs_followup() -- the reply-text heuristic that opens the 4s window
+  * MicBuffer        -- offset/blob/next_chunks bookkeeping of the mic thread
+
+Run: python3 -m unittest tests.test_voice_units -v
+"""
+from __future__ import annotations
+
+import array
+import os
+import struct
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import pudgy_voice as pv  # noqa: E402
+
+
+class FakeStdout:
+    """Stands in for arecord's pipe: serves fixed-size CHUNK slices, then b""."""
+
+    def __init__(self, data: bytes, chunk: int = pv.CHUNK):
+        self.data = data
+        self.chunk = chunk
+        self.pos = 0
+        self.reads = 0
+
+    def read(self, n: int) -> bytes:
+        self.reads += 1
+        if self.pos >= len(self.data):
+            time.sleep(0.01)
+            return b""
+        size = min(self.chunk, n)
+        out = self.data[self.pos:self.pos + size]
+        self.pos += len(out)
+        return out
+
+
+class FakeProc:
+    def __init__(self, stdout):
+        self.stdout = stdout
+
+    def terminate(self):
+        pass
+
+
+def tone_bytes(seconds: float = 0.5, freq: int = 440) -> bytes:
+    """Synthetic s16 mono tone; length is not a multiple of CHUNK on purpose."""
+    import math
+    n = int(pv.RATE * seconds)
+    buf = array.array("h")
+    for i in range(n):
+        buf.append(int(12000 * math.sin(2 * math.pi * freq * i / pv.RATE)))
+    if sys.byteorder == "big":
+        buf.byteswap()
+    return buf.tobytes()
+
+
+class NeedsFollowupTest(unittest.TestCase):
+    def test_empty_is_false(self):
+        self.assertFalse(pv.needs_followup(""))
+        self.assertFalse(pv.needs_followup(None))
+        self.assertFalse(pv.needs_followup("   "))
+
+    def test_closing_statement_is_false(self):
+        self.assertFalse(pv.needs_followup("Reminder set for noon."))
+        self.assertFalse(pv.needs_followup("Done, it's on your list."))
+        self.assertFalse(pv.needs_followup("The weather is sunny and warm today."))
+
+    def test_question_mark_is_true(self):
+        self.assertTrue(pv.needs_followup("Should I set it for noon?"))
+        self.assertTrue(pv.needs_followup("What did you mean?"))
+
+    def test_followup_phrase_without_question_mark(self):
+        for text in ("Would you like me to add that",
+                     "Do you want the reminder at noon",
+                     "Let me know if you want it changed",
+                     "Go ahead and tell me the time"):
+            self.assertTrue(pv.needs_followup(text), text)
+
+    def test_question_mark_only_counts_near_the_end(self):
+        long_prefix = "x" * 200 + "? " + "y" * 200
+        self.assertFalse(pv.needs_followup(long_prefix))
+
+    def test_none_of_the_phrases_is_a_false_positive(self):
+        for text in ("I saved your note.", "Calling your wife now.",
+                     "That is all."):
+            self.assertFalse(pv.needs_followup(text), text)
+
+
+class MicBufferTest(unittest.TestCase):
+    """MicBuffer must behave like an addressable tape, not a stream."""
+
+    def setUp(self):
+        self.payload = tone_bytes(1.0)
+        self.assertEqual(len(self.payload) % 2, 0, "s16 payload must be even")
+        self.stdout = FakeStdout(self.payload)
+        self.mic = pv.MicBuffer(FakeProc(self.stdout)).start()
+
+    def tearDown(self):
+        self.mic.stop()
+
+    def _wait_end(self, timeout: float = 3.0) -> int:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            end = self.mic.mark()
+            if end >= len(self.payload):
+                return end
+            time.sleep(0.01)
+        self.fail(f"buffer stalled at {self.mic.mark()}/{len(self.payload)}")
+
+    def test_mark_reaches_full_payload(self):
+        self.assertEqual(self._wait_end(), len(self.payload))
+
+    def test_mark_is_monotonic(self):
+        first = self.mic.mark()
+        self._wait_end()
+        self.assertGreaterEqual(self.mic.mark(), first)
+
+    def test_next_chunks_from_zero_returns_whole_payload(self):
+        self._wait_end()
+        pairs = self.mic.next_chunks(0)
+        self.assertTrue(pairs)
+        self.assertEqual(pairs[0][0], 0)
+        self.assertEqual(b"".join(d for _, d in pairs), self.payload)
+        # offsets are contiguous
+        for (off, data), (next_off, _) in zip(pairs, pairs[1:]):
+            self.assertEqual(off + len(data), next_off)
+
+    def test_next_chunks_trims_first_chunk_to_cursor(self):
+        self._wait_end()
+        cursor = pv.CHUNK + 100
+        pairs = self.mic.next_chunks(cursor)
+        self.assertTrue(pairs)
+        self.assertEqual(pairs[0][0], cursor)
+        # the first pair is trimmed to end where the second buffered chunk starts
+        first_end = pv.CHUNK * 2
+        self.assertEqual(pairs[0][1], self.payload[cursor:first_end])
+        self.assertEqual(b"".join(d for _, d in pairs), self.payload[cursor:])
+
+    def test_next_chunks_at_tail_is_empty(self):
+        self._wait_end()
+        cursor = self.mic.mark() + 2 * pv.CHUNK   # newer than everything buffered
+        self.assertEqual(self.mic.next_chunks(cursor), [])
+
+    def test_blob_spans_chunk_boundaries(self):
+        self._wait_end()
+        start, end = 1500, 1500 + 2 * pv.CHUNK + 777
+        self.assertEqual(self.mic.blob(start, end), self.payload[start:end])
+
+    def test_blob_open_ended_runs_to_newest(self):
+        self._wait_end()
+        start = pv.CHUNK * 2 + 3
+        self.assertEqual(self.mic.blob(start), self.payload[start:])
+
+    def test_blob_clips_to_held_audio(self):
+        self._wait_end()
+        self.assertEqual(self.mic.blob(0, 10), self.payload[:10])
+        # asking past the newest byte returns nothing new
+        self.assertEqual(self.mic.blob(self.mic.mark() + 100), b"")
+        # a range entirely before the buffer start (start < 0 offset guard)
+        self.assertEqual(self.mic.blob(0, 0), b"")
+
+    def test_level_sees_the_tone(self):
+        """Sanity: the synthetic tone is above the SILENCE_RMS gate."""
+        self._wait_end()
+        self.assertGreater(pv._level(self.payload[:pv.CHUNK]), pv.SILENCE_RMS)
+
+
+class MicBufferTrimTest(unittest.TestCase):
+    """A tiny keep window must drop old chunks (rolling buffer behaviour)."""
+
+    def test_old_chunks_are_evicted(self):
+        payload = tone_bytes(0.6)
+        stdout = FakeStdout(payload)
+        mic = pv.MicBuffer(FakeProc(stdout), keep_seconds=0.001).start()
+        try:
+            deadline = time.time() + 3.0
+            while time.time() < deadline and mic.mark() < len(payload):
+                time.sleep(0.01)
+            self.assertEqual(mic.mark(), len(payload))
+            held = b"".join(d for _, d in list(mic.chunks))
+            self.assertLess(len(held), len(payload))
+            self.assertLessEqual(len(held), pv.CHUNK)   # only the newest chunk
+            self.assertTrue(payload.endswith(held))
+        finally:
+            mic.stop()
+
+
+class StripWakeTest(unittest.TestCase):
+    """strip_wake() drops the prefix + fuzzy name, keeps the actual command."""
+
+    def test_drops_prefix_and_name(self):
+        self.assertEqual(pv.strip_wake("hey pudgy set a timer"), "set a timer")
+        self.assertEqual(pv.strip_wake("Okay fudgy, turn it up"), "turn it up")
+
+    def test_keeps_command_without_wake(self):
+        self.assertEqual(pv.strip_wake("set a timer"), "set a timer")
+
+
+if __name__ == "__main__":
+    unittest.main()

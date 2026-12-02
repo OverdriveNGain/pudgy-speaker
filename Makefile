@@ -1,0 +1,28 @@
+REPO := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+PY   := /usr/bin/python3
+UNIT := pudgy-voice.service
+
+.PHONY: run restart status logs chime stop test
+
+run:            ## restart the loop (through systemd)
+	systemctl --user restart $(UNIT)
+	systemctl --user --no-pager --lines=0 status $(UNIT) | head -5
+
+restart: run
+
+status:         ## unit state + loop process count
+	systemctl --user --no-pager status $(UNIT) || true
+	@echo "--- loop processes (want exactly 1) ---"
+	@pgrep -af "^$(PY) .*pudgy_voice.py run" || echo "none"
+
+logs:           ## follow the loop log
+	tail -f $(REPO)/state/voice/listen.log
+
+chime:          ## regenerate + play both chimes (ascending, then descending)
+	$(PY) $(REPO)/pudgy_voice.py chime
+
+stop:
+	systemctl --user stop $(UNIT)
+
+test:           ## hermetic unit tests (no mic, no audio)
+	cd $(REPO) && $(PY) -m unittest tests.test_voice_units -v

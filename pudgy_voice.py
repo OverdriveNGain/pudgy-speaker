@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""Pudgy local voice loop for the EMEET OfficeCore M1A speakerphone.
+
+Flow (all local except the existing DeepSeek TTS):
+  always-on mic -> Vosk keyword spot ("hey pudgy" / "okay pudgy")
+  -> chime (debounced, once per wake) -> cached filler ("Okay, hold on.")
+  -> capture command until 1s of silence -> Vosk transcript
+  -> `openclaw agent --session-key <main> --json` -> reply text
+  -> TTS out through the M1A -> 3s follow-up window -> back to wake mode.
+
+Every ALSA call runs through `sg audio -c ...` because the gateway process was
+started before `jeremy` joined the audio group.
+
+Usage:
+  pudgy_voice.py run                 # main loop (logs to <repo>/state/voice/listen.log)
+  pudgy_voice.py run --once          # one wake->reply cycle, bounded by --seconds
+  pudgy_voice.py record --seconds 4  # mic level + transcript check
+  pudgy_voice.py say "text"          # TTS out only
+  pudgy_voice.py chime               # regenerate + play the wake chime
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import math
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import wave
+from collections import deque
+
+# Everything runtime lives inside this repo; `state/` is gitignored.
+REPO = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(REPO, "state", "voice")
+# The one external dependency: nest_say.py (Tagalog detect/translate + DeepSeek
+# TTS fallback) still lives in the main OpenClaw workspace scripts dir.
+WS = os.path.expanduser("~/.openclaw/workspace")
+MODEL = os.path.join(STATE, "vosk-model-small-en-us-0.15")
+LOG = os.path.join(STATE, "listen.log")
+FILLER_DIR = os.path.join(STATE, "filler")
+CHIME_UP = os.path.join(STATE, "chime-up.wav")
+CHIME_DOWN = os.path.join(STATE, "chime-down.wav")
+CHIME = CHIME_UP            # legacy alias: the wake chime is the ascending one
+CHIME_VER = "v4-updown"     # bump whenever a chime recipe changes
+CHIME_VOLUME = 0.6          # -4.5 dB, Jeremy 2026-12-02: 20% perceived quieter
+CARD = "hw:1,0"
+RATE = 16000
+PIPER = os.path.join(STATE, "piper", "en_US-ryan-medium.onnx")
+CHUNK = 4000          # 125 ms of 16k mono s16
+
+WAKE_WORDS = ("hey pudgy", "okay pudgy", "hi pudgy")
+# The grammar-restricted recognizer maps ANY speech onto the closest allowed
+# phrase ("okay google" -> 'okay [unk]'), which caused constant false wakes.
+# So a grammar hit is only a CANDIDATE: the last few seconds are re-transcribed
+# with the free (unrestricted) recognizer and must contain one of these tokens.
+WAKE_VERIFY = ("pudgy", "pudgie", "pudge", "pudgi", "budgy", "budgie",
+               "pud you", "pud u", "put your", "puddy", "puddi", "budge",
+               "fudgy", "fudge", "budget", "pudg", "pooja", "puggy")
+# whisper hears "pudgy" as all sorts of things on a far-field mic (fudgy,
+# budget, pudge). Accept close phonetic matches, but only next to a wake
+# prefix, so background chatter does not fire the chime.
+WAKE_PREFIX = ("hey", "hay", "hi", "okay", "ok", "okey", "yo")
+
+
+def is_wake(text: str) -> bool:
+    words = re.findall(r"[a-z']+", text.lower())
+    if not any(w in WAKE_PREFIX for w in words):
+        return False
+    for w in words:
+        if w in WAKE_VERIFY:
+            return True
+        if len(w) >= 4 and difflib.SequenceMatcher(None, w, "pudgy").ratio() >= 0.66:
+            return True
+        if len(w) >= 4 and difflib.SequenceMatcher(None, w, "pudge").ratio() >= 0.66:
+            return True
+    return False
+FILLERS = ("Okay, hold on.", "Okay, give me a sec.", "Got it, one moment.",
+           "Okay, one sec.")
+AGENT_KEY = os.environ.get("PUDGY_AGENT_SESSION", "agent:main:voice")
+
+SILENCE_RMS = 0.012     # ~ -38 dBFS
+CMD_MIN_SPEECH = 0.35   # seconds of speech before a command counts
+CMD_MAX = 12.0
+CMD_END_SILENCE = 2.0
+SEG_END_SILENCE = 0.55   # silence that ends a speech segment
+FOLLOWUP_WINDOW = 4.0    # Jeremy 2026-12-02: 4s to start a follow-up turn
+WAKE_COOLDOWN = 2.0
+PREROLL_SECONDS = 0.30   # audio kept before the level trigger
+BUFFER_SECONDS = 45.0    # rolling mic buffer (transcribe/chime windows live here)
+
+# Reply-text heuristic (Jeremy 2026-12-02, option 5a) deciding whether Pudgy's
+# answer invites another spoken turn without the wake word.
+FOLLOWUP_PHRASES = (
+    "would you like", "do you want", "did you mean", "should i", "shall i",
+    "want me to", "anything else", "let me know", "tell me", "say the word",
+    "what time", "which one", "how many", "what else", "go ahead",
+    "can you tell me", "what should", "when should",
+)
+
+
+def log(msg: str) -> None:
+    os.makedirs(STATE, exist_ok=True)
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line, flush=True)
+    with open(LOG, "a") as fh:
+        fh.write(line + "\n")
+
+
+def alsa(cmd: str) -> list[str]:
+    return ["sg", "audio", "-c", cmd]
+
+
+def open_mic() -> subprocess.Popen:
+    cmd = f"arecord -D {CARD} -f S16_LE -r {RATE} -c 1 -q -t raw"
+    return subprocess.Popen(alsa(cmd), stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, bufsize=0)
+
+
+class MicBuffer:
+    """Continuous mic reader thread with a rolling absolute-offset buffer.
+
+    Jeremy 2026-12-02: the old loop read the mic inline, so every whisper
+    transcription and every chime/TTS playback blocked it and ALSA dropped the
+    audio in between -- you said "hey pudgy", heard the chime, and the command
+    you spoke in the gap was gone ("command: speech=0.0s"). Now a thread always
+    drains the mic and everything stays addressable by absolute byte offset, so
+    speech that lands mid-transcription can still be recovered as the command.
+    """
+
+    def __init__(self, proc: subprocess.Popen,
+                 keep_seconds: float = BUFFER_SECONDS):
+        self.proc = proc
+        self.keep = int(RATE * 2 * keep_seconds)
+        self.chunks: deque[tuple[int, bytes]] = deque()
+        self.end = 0            # absolute offset one past the newest byte
+        self.cond = threading.Condition()
+        self.stopped = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> "MicBuffer":
+        self.thread.start()
+        return self
+
+    def _run(self) -> None:
+        while not self.stopped:
+            data = self.proc.stdout.read(CHUNK)
+            if not data:
+                time.sleep(0.05)
+                continue
+            with self.cond:
+                self.chunks.append((self.end, data))
+                self.end += len(data)
+                while self.chunks and self.end - self.chunks[0][0] > self.keep:
+                    self.chunks.popleft()
+                self.cond.notify_all()
+
+    def mark(self) -> int:
+        """Absolute offset of the newest buffered byte (a 'now' cursor)."""
+        with self.cond:
+            return self.end
+
+    def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+        """Chunk pairs newer than cursor, trimmed so the first one starts at it."""
+        with self.cond:
+            out = [(o, d) for (o, d) in self.chunks if o + len(d) > cursor]
+        if not out:
+            return []
+        first_off, first_data = out[0]
+        skip = max(0, cursor - first_off)
+        if skip:
+            out[0] = (cursor, first_data[skip:])
+        return out
+
+    def blob(self, start: int, end: int | None = None) -> bytes:
+        """Buffered audio between two absolute offsets (clipped to what is held)."""
+        with self.cond:
+            chunks = list(self.chunks)
+        buf = bytearray()
+        for off, data in chunks:
+            if off + len(data) <= start:
+                continue
+            if end is not None and off >= end:
+                break
+            a = max(0, start - off)
+            b = len(data) if end is None else min(len(data), end - off)
+            if b > a:
+                buf += data[a:b]
+        return bytes(buf)
+
+    def wait(self, cursor: int, timeout: float = 0.25) -> None:
+        """Block briefly until audio newer than cursor arrives."""
+        with self.cond:
+            if self.end <= cursor:
+                self.cond.wait(timeout)
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+def play(path: str, volume: float = 1.0, raw: bool = True) -> int:
+    """Play a wav/mp3 on the M1A. Returns the ffmpeg/aplay exit code.
+
+    Note: very short clips can be swallowed by the hw: device because the
+    buffer is not drained before close, so short sounds (chime/fillers) are
+    rendered at 48k stereo and played with aplay, which drains properly.
+
+    raw=False forces the ffmpeg -> alsa path instead (used by the chime; Jeremy
+    2026-12-02: the aplay path was not reliably audible on the M1A while the
+    ffmpeg path always is).
+    """
+    wav = path.lower().endswith(".wav")
+    fmt_ok = False
+    if wav:
+        try:
+            with wave.open(path) as w:
+                fmt_ok = (w.getframerate() == 48000 and w.getnchannels() == 2
+                          and w.getsampwidth() == 2)
+        except Exception:
+            fmt_ok = False
+    if fmt_ok and raw:
+        cmd = f"aplay -q -D {CARD} {path}"
+    else:
+        af = f"volume={volume},apad=pad_dur=0.25"
+        cmd = (f"ffmpeg -hide_banner -loglevel error -i {path} -af {af} "
+               f"-f alsa -ar 48000 -ac 2 {CARD}")
+    return subprocess.run(alsa(cmd), stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, timeout=120).returncode
+
+
+def ensure_chime(direction: str = "up") -> str:
+    """Render (once) and return the wake/reply chimes as 48k stereo wavs.
+
+    up   = ascending double ding (1046 then 1568 Hz): wake confirmed, and the
+           opening of every follow-up listening window.
+    down = short descending pair (1568 then 1046 Hz, about 0.6s): the listening
+           window closed with nobody talking, i.e. the request was cancelled.
+
+    Jeremy 2026-12-02: chime playback is 20% quieter (CHIME_VOLUME, -4.5 dB) and
+    the descending tone marks a cancelled request, not the end of a captured
+    prompt (the spoken filler covers that). Bump CHIME_VER when a recipe changes
+    so the cached wav regenerates.
+    """
+    path = CHIME_DOWN if direction == "down" else CHIME_UP
+    ver_file = path + ".version"
+    need = True
+    try:
+        with open(ver_file) as f:
+            need = f.read().strip() != CHIME_VER
+    except OSError:
+        need = True
+    if not need:
+        # A matching version file is not enough: the wav itself may have been
+        # deleted (e.g. by the `chime` subcommand") or truncated, so treat a
+        # missing/bad file as "needs render" too.
+        if not os.path.exists(path):
+            need = True
+        else:
+            try:
+                with wave.open(path) as w:
+                    need = not (w.getframerate() == 48000
+                                and w.getnchannels() == 2)
+            except Exception:
+                need = True
+    if need:
+        os.makedirs(STATE, exist_ok=True)
+        if direction == "down":
+            cmd = (
+                'ffmpeg -hide_banner -loglevel error '
+                '-f lavfi -i "sine=frequency=1568:duration=0.16" '
+                '-f lavfi -i "sine=frequency=1046:duration=0.20" '
+                '-f lavfi -i "anullsrc=r=48000:cl=stereo" '
+                '-filter_complex "[0][1]concat=n=2:v=0:a=1,volume=6.0,'
+                'volume=1.1,apad=pad_dur=0.22[aout]" '
+                '-map "[aout]" -t 0.62 -ar 48000 -ac 2 -c:a pcm_s16le '
+                f'-y {path}'
+            )
+        else:
+            cmd = (
+                'ffmpeg -hide_banner -loglevel error '
+                '-f lavfi -i "sine=frequency=1046:duration=0.18" '
+                '-f lavfi -i "sine=frequency=1568:duration=0.22" '
+                '-f lavfi -i "anullsrc=r=48000:cl=stereo" '
+                '-filter_complex "[0][1]concat=n=2:v=0:a=1,volume=6.0,asplit=2[a][b];'
+                '[a]adelay=0|0[aa];[b]adelay=700|700[bb];'
+                '[aa][bb]amix=inputs=2:duration=longest:dropout_transition=0,'
+                'volume=1.4,apad=pad_dur=0.25[aout]" '
+                '-map "[aout]" -t 1.3 -ar 48000 -ac 2 -c:a pcm_s16le '
+                f'-y {path}'
+            )
+        subprocess.run(cmd, shell=True, check=True)
+        try:
+            with open(ver_file, "w") as f:
+                f.write(CHIME_VER + "\n")
+        except OSError:
+            pass
+    return path
+
+
+def chime(direction: str = "up") -> int:
+    """Play a chime at the user-facing volume. Returns the player exit code."""
+    return play(ensure_chime(direction), volume=CHIME_VOLUME, raw=False)
+
+
+def needs_followup(text: str) -> bool:
+    """True when Pudgy's reply invites another spoken turn (Jeremy 2026-12-02).
+
+    Heuristic only, no extra model call: a question mark, or a phrase that asks
+    the user for something, opens the 4s follow-up window. Closing statements
+    like "Reminder set for noon" do not.
+    """
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    if "?" in t[-120:]:
+        return True
+    return any(p in t for p in FOLLOWUP_PHRASES)
+
+
+def piper_wav(text: str, out_wav: str) -> bool:
+    """Local US-English TTS (piper). Returns False if unavailable."""
+    exe = shutil.which("piper") or os.path.expanduser("~/.local/bin/piper")
+    if not os.path.exists(exe) or not os.path.exists(PIPER):
+        return False
+    try:
+        res = subprocess.run([exe, "--model", PIPER, "--output_file", out_wav],
+                             input=text.encode(), capture_output=True, timeout=120)
+    except Exception:
+        return False
+    return res.returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 1000
+
+
+def speak(text: str) -> None:
+    """English-only out: piper (neutral US accent), DeepSeek TTS as fallback."""
+    os.makedirs(STATE, exist_ok=True)
+    spoken = text
+    sys.path.insert(0, os.path.join(WS, "scripts"))
+    try:
+        import nest_say
+        if nest_say.looks_tagalog(spoken):
+            spoken = nest_say.translate_to_english(spoken) or spoken
+            log(f"spoken (translated): {spoken[:120]!r}")
+    except Exception as exc:
+        log(f"translate skipped: {exc}")
+    if piper_wav(spoken, os.path.join(STATE, "tts.wav")):
+        play(os.path.join(STATE, "tts.wav"))
+        return
+    sys.path.insert(0, os.path.join(WS, "scripts"))
+    import nest_say
+    os.makedirs(nest_say.MEDIA_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    wav = os.path.join(nest_say.MEDIA_DIR, f"m1a-{stamp}.wav")
+    mp3 = os.path.join(nest_say.MEDIA_DIR, f"m1a-{stamp}.mp3")
+    spoken = nest_say.normalize_for_tts(spoken)
+    if nest_say.looks_tagalog(spoken):
+        spoken = nest_say.translate_to_english(spoken)
+    nest_say.tts(spoken, "tide", wav)
+    nest_say.to_mp3(wav, mp3)
+    play(mp3)
+    for p in (wav, mp3):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def ensure_fillers() -> list[str]:
+    """Pre-render the ack lines once so they play instantly (local piper)."""
+    os.makedirs(FILLER_DIR, exist_ok=True)
+    paths = []
+    for i, line in enumerate(FILLERS):
+        path = os.path.join(FILLER_DIR, f"filler-{i}.wav")
+        if not os.path.exists(path) and not piper_wav(line, path):
+            log(f"filler render failed: {line!r}")
+            continue
+        paths.append(path)
+    return paths
+
+
+def ask_agent(text: str, timeout: float = 180.0) -> str:
+    prompt = (
+        f"{text}\n\n"
+        "[voice device: reply in ENGLISH only, plain text, max 2 short sentences, "
+        "no markdown, no emoji, this is read aloud by TTS]"
+    )
+    cmd = ["openclaw", "agent", "--session-key", AGENT_KEY,
+           "--message", prompt, "--json"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "Sorry, that took too long."
+    out = res.stdout.strip()
+    if not out:
+        log(f"agent: empty stdout (rc={res.returncode}) {res.stderr[-200:]}")
+        return "Sorry, something went wrong."
+    try:
+        data = json.loads(out)
+        reply = (data.get("result", {}).get("meta", {})
+                 .get("finalAssistantVisibleText", ""))
+    except json.JSONDecodeError:
+        reply = out
+    return reply.strip()
+
+
+def speakable(text: str, limit: int = 420) -> str:
+    """Strip markdown/URLs so TTS does not read punctuation soup."""
+    t = re.sub(r"```.*?```", " ", text, flags=re.S)
+    t = re.sub(r"https?://\S+", "link", t)
+    t = re.sub(r"^[#>*\-\s]+", "", t, flags=re.M)
+    t = re.sub(r"[*_`]", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if len(t) > limit:
+        cut = t[:limit]
+        t = cut[:cut.rfind(" ")][:limit] + "."
+    return t
+
+
+def _level(data: bytes) -> float:
+    if not data:
+        return 0.0
+    import array
+    samples = array.array("h")
+    samples.frombytes(data[: len(data) - (len(data) % 2)])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    peak = max(max(samples), -min(samples))
+    return peak / 32768.0
+
+
+def _recognizer(vocab=None):
+    import vosk
+    vosk.SetLogLevel(-1)
+    model = vosk.Model(MODEL)
+    return model, vosk.KaldiRecognizer(model, RATE,
+                                       json.dumps(vocab) if vocab else None)
+
+
+def strip_wake(text: str) -> str:
+    """Drop "hey/okay" plus the (fuzzy-mangled) wake name from a transcript."""
+    def _is_name(w: str) -> bool:
+        if w in WAKE_VERIFY:
+            return True
+        return len(w) >= 4 and (
+            difflib.SequenceMatcher(None, w, "pudgy").ratio() >= 0.66
+            or difflib.SequenceMatcher(None, w, "pudge").ratio() >= 0.66)
+
+    out: list[str] = []
+    dropped_prefix = False
+    dropped_name = False
+    for w in text.split():
+        clean = re.sub(r"[^a-z']", "", w.lower())
+        if not dropped_prefix and clean in WAKE_PREFIX:
+            dropped_prefix = True
+            continue
+        if not dropped_name and _is_name(clean):
+            dropped_name = True
+            continue
+        out.append(w)
+    return " ".join(out).strip(" ,.?!")
+
+
+def _scan_levels(audio: bytes) -> tuple[float, float]:
+    """(speech_seconds, trailing_silence_seconds) for a blob of mic audio."""
+    speech = 0.0
+    silence = 0.0
+    frame = CHUNK
+    step = frame / (RATE * 2)
+    for i in range(0, len(audio), frame):
+        if _level(audio[i:i + frame]) > SILENCE_RMS:
+            speech += step
+            silence = 0.0
+        else:
+            silence += step
+    return speech, silence
+
+
+def capture_command(mic: "MicBuffer", start: int, preseed: bytes = b"",
+                    followup: bool = False) -> str:
+    """Collect audio from absolute offset `start` until silence; transcribe it.
+
+    `preseed` is speech already buffered before this call (e.g. spoken while
+    whisper was transcribing the wake phrase) and is transcribed together with
+    the live audio. Returns '' when nothing was said.
+    """
+    audio = bytearray(preseed)
+    speech, silence = _scan_levels(preseed)
+    peak = _level(preseed) if preseed else 0.0
+    cursor = start
+    started = time.time()
+    while True:
+        pairs = mic.next_chunks(cursor)
+        if not pairs:
+            if not followup and speech == 0 and time.time() - started > 6:
+                break
+            if followup and speech == 0 and time.time() - started > FOLLOWUP_WINDOW:
+                break
+            if time.time() - started > CMD_MAX:
+                break
+            mic.wait(cursor, 0.05)
+            continue
+        for off, data in pairs:
+            cursor = off + len(data)
+            audio += data
+            lvl = _level(data)
+            peak = max(peak, lvl)
+            if lvl > SILENCE_RMS:
+                speech += CHUNK / (RATE * 2)
+                silence = 0.0
+            else:
+                silence += CHUNK / (RATE * 2)
+        if speech >= CMD_MIN_SPEECH and silence >= CMD_END_SILENCE:
+            break
+        if time.time() - started > CMD_MAX:
+            break
+    text = whisper_text(bytes(audio)) if speech > 0 else ""
+    db = 20 * math.log10(peak) if peak > 0 else -90.0
+    if followup:
+        log(f"followup: peak={db:.1f} dBFS text={text!r}")
+    else:
+        log(f"command: speech={speech:.1f}s peak={db:.1f} dBFS text={text!r}")
+    return text
+
+
+def _whisper():
+    """Cached local faster-whisper model (base.en, int8 CPU). ~0.65s per check."""
+    global _WHISPER
+    if _WHISPER is None:
+        from faster_whisper import WhisperModel
+        _WHISPER = WhisperModel("base.en", device="cpu", compute_type="int8")
+    return _WHISPER
+
+
+_WHISPER = None
+
+
+def whisper_text(raw: bytes, fast: bool = False) -> str:
+    """Transcribe a clip with the local whisper model.
+
+    fast=True uses greedy decoding with no VAD pass: used for the wake check so
+    the chime fires close behind the wake phrase instead of ~2s later.
+    """
+    import numpy as np
+    if len(raw) < int(RATE * 2 * 0.3):
+        return ""
+    audio = np.frombuffer(raw[: len(raw) - (len(raw) % 2)], dtype=np.int16)
+    audio = audio.astype(np.float32) / 32768.0
+    kwargs = dict(beam_size=1, vad_filter=False) if fast else dict(
+        beam_size=5, vad_filter=True)
+    segs, _ = _whisper().transcribe(audio, language="en", **kwargs)
+    return " ".join(s.text for s in segs).strip()
+
+
+def whisper_verify(raw: bytes) -> str:
+    """Transcribe the rolling mic window to check a wake candidate."""
+    return whisper_text(raw).lower()
+def save_sample(raw: bytes, tag: str) -> None:
+    """Keep rejected/accepted wake audio so we can audit the detector later."""
+    try:
+        d = os.path.join(STATE, f"{tag}s")
+        os.makedirs(d, exist_ok=True)
+        files = sorted(os.listdir(d))
+        for old in files[:-20]:          # keep the newest 20 only
+            os.unlink(os.path.join(d, old))
+        path = os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}.wav")
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(raw)
+    except Exception as exc:
+        log(f"save_sample failed: {exc}")
+
+
+def run(seconds: float | None = None, once: bool = False) -> int:
+    """Wake-word loop: buffered mic -> whisper -> chime -> command -> reply.
+
+    Vosk's grammar spotter was dropped: it either forced random speech onto the
+    wake phrases (false chimes) or missed real wake words on this far-field mic.
+    A speech segment is cut by level, transcribed by local whisper, and the wake
+    phrase is matched fuzzily against that transcript.
+
+    Ordering (Jeremy 2026-12-02): mic is drained by a background thread at all
+    times, so the chime can play the instant a wake is confirmed without losing
+    the words spoken while whisper was still decoding, and each segment is cut
+    from absolute offsets so segments can no longer overlap or double-report.
+    """
+    fillers = ensure_fillers()
+    ensure_chime()
+    _whisper()   # warm the model so the first real utterance is not slow
+    proc = open_mic()
+    mic = MicBuffer(proc).start()
+    log(f"run: started (agent={AGENT_KEY}, fillers={len(fillers)})")
+    last_wake = 0.0
+    idle_peak = 0.0
+    t0 = time.time()
+    cursor = mic.mark()
+    preroll: list[tuple[int, bytes]] = []
+    preroll_max = int(RATE * 2 * PREROLL_SECONDS)
+    seg_start: int | None = None
+    seg_bytes = 0
+    silence = 0.0
+    try:
+        while True:
+            if seconds and time.time() - t0 > seconds:
+                break
+            pairs = mic.next_chunks(cursor)
+            if not pairs:
+                mic.wait(cursor, 0.05)
+                continue
+            for off, data in pairs:
+                cursor = off + len(data)
+                lvl = _level(data)
+                idle_peak = max(idle_peak, lvl)
+                if seg_start is None:
+                    preroll.append((off, data))
+                    preroll_bytes = sum(len(d) for _, d in preroll)
+                    while preroll and preroll_bytes > preroll_max:
+                        preroll_bytes -= len(preroll[0][1])
+                        preroll.pop(0)
+                    if lvl > SILENCE_RMS:
+                        seg_start = preroll[0][0]
+                        seg_bytes = cursor - seg_start
+                        preroll = []
+                        silence = 0.0
+                    continue
+                seg_bytes = cursor - seg_start
+                silence = 0.0 if lvl > SILENCE_RMS else silence + CHUNK / (RATE * 2)
+                too_long = seg_bytes >= int(RATE * 2 * 8)
+                if silence < SEG_END_SILENCE and not too_long:
+                    continue
+                seg_end = cursor
+                segment = mic.blob(seg_start, seg_end)
+                seg_start = None
+                preroll = []
+                text = whisper_text(segment, fast=True)
+                if not text:
+                    continue
+                if time.time() - last_wake < WAKE_COOLDOWN:
+                    continue
+                if not is_wake(text):
+                    log(f"heard (no wake): {text!r}")
+                    continue
+                save_sample(segment, "accept")
+                last_wake = time.time()
+                log(f"WAKE: {text!r}")
+                # Chime first, right after the wake is confirmed. Whatever was
+                # said while whisper decoded is still buffered and becomes the
+                # command; audio recorded during the chime itself is skipped.
+                chime_from = mic.mark()
+                rc = chime("up")
+                chime_to = mic.mark()
+                log(f"chime played (up, rc={rc})")
+                command = strip_wake(text)
+                if len(command.split()) >= 2:
+                    log(f"command (same breath): {command!r}")
+                else:
+                    pre = mic.blob(seg_end, chime_from)
+                    command = capture_command(mic, chime_to, preseed=pre)
+                cursor = mic.mark()
+                if not command:
+                    # Wake word followed by nothing: the user cancelled, so the
+                    # descending tone closes the turn (Jeremy 2026-12-02).
+                    log("command: empty, request cancelled")
+                    log(f"cancel chime played (down, rc={chime('down')})")
+                    continue
+                turn = command
+                round_no = 0
+                while turn:
+                    round_no += 1
+                    tag = "" if round_no == 1 else f" [{round_no}]"
+                    if fillers:
+                        play(random.choice(fillers), raw=False)
+                    reply = ask_agent(turn)
+                    log(f"reply{tag}: {reply[:160]!r}")
+                    if reply:
+                        speak(speakable(reply))
+                    listen = needs_followup(reply)
+                    log(f"followup needed{tag}: {listen}")
+                    if not listen:
+                        break
+                    # Ascending chime opens the window, descending closes it.
+                    chime("up")
+                    cursor = mic.mark()
+                    turn = capture_command(mic, cursor, followup=True)
+                    cursor = mic.mark()
+                    if not turn:
+                        log(f"followup{tag}: nothing within {FOLLOWUP_WINDOW:.0f}s")
+                        chime("down")
+                        break
+                    log(f"followup{tag}: {turn!r}")
+                cursor = mic.mark()
+                seg_start = None
+                preroll = []
+            if once:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        mic.stop()
+        proc.terminate()
+        log(f"run: stopped (idle peak {20 * math.log10(idle_peak) if idle_peak else -90:.1f} dBFS)")
+    return 0
+
+
+def record(seconds: float = 4.0) -> int:
+    os.makedirs(STATE, exist_ok=True)
+    wav = os.path.join(STATE, "cmd.wav")
+    subprocess.run(alsa(f"arecord -D {CARD} -f S16_LE -r {RATE} -c 1 "
+                        f"-d {seconds} -q {wav}"), check=True)
+    with wave.open(wav) as w:
+        frames = w.readframes(w.getnframes())
+    model, rec = _recognizer()
+    rec.AcceptWaveform(frames)
+    text = json.loads(rec.FinalResult()).get("text", "")
+    log(f"record: peak {20 * (_level(frames) or 1e-9):.1f} dBFS | text={text!r}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Pudgy local voice loop (M1A)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--seconds", type=float, default=None)
+    p_run.add_argument("--once", action="store_true")
+    p_rec = sub.add_parser("record")
+    p_rec.add_argument("--seconds", type=float, default=4.0)
+    p_say = sub.add_parser("say")
+    p_say.add_argument("text")
+    sub.add_parser("chime")
+    args = ap.parse_args()
+    if not shutil.which("sg"):
+        print("sg missing (util-linux)", file=sys.stderr)
+        return 2
+    if args.cmd == "run":
+        return run(args.seconds, args.once)
+    if args.cmd == "record":
+        return record(args.seconds)
+    if args.cmd == "say":
+        speak(args.text)
+        return 0
+    rc = 0
+    for direction in ("down", "up"):
+        p = CHIME_DOWN if direction == "down" else CHIME_UP
+        if os.path.exists(p):
+            os.unlink(p)
+        rc |= chime(direction)
+        time.sleep(0.4)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

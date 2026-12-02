@@ -1,0 +1,171 @@
+# Pudgy Speaker — local voice loop for the EMEET OfficeCore M1A
+
+Always-on, mostly-local voice loop. Say **"hey pudgy"** (or "okay pudgy"),
+hear a chime, ask your question, and Pudgy answers out loud through the same
+speakerphone. Only the agent reply and the optional DeepSeek TTS leave the
+machine; wake detection, command transcription and normal TTS are local.
+
+```
+mic (always on) ──► MicBuffer thread (rolling 45 s buffer, absolute offsets)
+                     │
+                     ├─ level gate → speech segment cut on 0.55 s silence
+                     │      └─ whisper base.en (greedy, fast) → is_wake()
+                     │              └─ hit ⇒ ascending chime + command capture
+                     └─ command → `openclaw agent` → reply → piper TTS
+                                     └─ needs_followup()? ⇒ 4 s window
+```
+
+## Hardware
+
+| Piece | Value |
+|---|---|
+| Device | EMEET OfficeCore M1A speakerphone |
+| ALSA PCM | `hw:1,0` (`CARD` in the script) |
+| Format | 16 kHz mono s16le in, 48 kHz stereo out |
+
+The card index can move between boots. If nothing plays or nothing is heard:
+
+```
+sg audio -c "aplay -l"     # find the M1A's card number
+sg audio -c "arecord -l"
+```
+
+and update `CARD`.
+
+Every ALSA call is wrapped in `sg audio -c ...` because the gateway/agent
+process may predate `jeremy` being added to the `audio` group. The systemd user
+unit therefore needs **no** `Group=audio` hack — `sg` supplies the group.
+
+## Running
+
+Installed as a systemd user unit (`~/.config/systemd/user/pudgy-voice.service`),
+`Restart=always`, `RestartSec=3`, enabled at `default.target` (lingering is on).
+
+```
+make status      # unit state + process count
+make run         # restart the loop
+make logs        # tail state/voice/listen.log
+make chime       # regenerate + play both chimes
+make test        # hermetic unit tests
+make stop
+systemctl --user restart pudgy-voice      # the raw form
+journalctl --user -u pudgy-voice -f       # stdout/stderr (state/voice/run.out too)
+```
+
+Manual foreground run (debugging, Ctrl-C to stop — stop the unit first, two
+loops fight over the mic):
+
+```
+/usr/bin/python3 -u pudgy_voice.py run
+/usr/bin/python3 pudgy_voice.py run --once --seconds 30
+/usr/bin/python3 pudgy_voice.py record --seconds 4   # mic level + Vosk transcript
+/usr/bin/python3 pudgy_voice.py say "hello there"    # TTS out only
+```
+
+## Architecture notes
+
+**MicBuffer thread.** A daemon thread drains `arecord` continuously into a
+rolling deque of `(absolute_offset, bytes)`. Everything else addresses audio by
+absolute byte offset (`mark()`, `next_chunks()`, `blob()`), so the loop never
+blocks the mic while whisper decodes, a chime plays, or TTS speaks. Speech that
+arrives mid-transcription is still recoverable as the command (this was the
+"command: speech=0.0s" bug class).
+
+**Wake detection.** A speech segment ends after `SEG_END_SILENCE` of silence
+(or 8 s max, or 3 s of trailing silence in the follow-up path). It is
+transcribed with whisper `base.en`, greedy decode, **no VAD pass** (`fast=True`)
+so the chime lands close behind the wake phrase. `is_wake()` needs a wake
+prefix (`hey/hi/okay/yo/...`) *and* a fuzzy name match (`difflib` ratio ≥ 0.66
+against "pudgy"/"pudge", or an explicit `WAKE_VERIFY` token) — far-field mics
+hear "pudgy" as fudgy/budget/pudge. Accepted wake audio is saved to
+`state/voice/accepts/` (last 20) for auditing.
+
+**Chime semantics.**
+
+| Tone | Recipe (`CHIME_VER`) | Meaning |
+|---|---|---|
+| ascending | 1046 Hz → 1568 Hz, echo pair | wake confirmed **and** every follow-up window opening |
+| descending | 1568 Hz → 1046 Hz, ~0.6 s | the listening window closed with nobody talking — request cancelled |
+
+Chime wavs are rendered once into `state/voice/chime-*.wav` with a
+`.version` sidecar; bump `CHIME_VER` when a recipe changes and they regenerate
+on next use. `make chime` deletes and re-renders both.
+
+**Conversation chain.** After the reply, `needs_followup()` (question mark in
+the last 120 chars, or one of `FOLLOWUP_PHRASES`) decides whether to open a
+window: ascending chime, then up to `FOLLOWUP_WINDOW` seconds to start talking.
+Empty window ⇒ descending chime, turn over. Chains are unlimited — each answer
+that invites another turn reopens the window.
+
+## Tunables (`pudgy_voice.py`, top of file)
+
+| Constant | Default | What it does |
+|---|---|---|
+| `SILENCE_RMS` | `0.012` (~ −38 dBFS) | level gate for "this is speech" |
+| `SEG_END_SILENCE` | `0.55` s | silence that ends a speech segment |
+| `CMD_END_SILENCE` | `2.0` s | silence that ends a captured command |
+| `FOLLOWUP_WINDOW` | `4.0` s | time to start a follow-up turn |
+| `CHIME_VOLUME` | `0.6` (−4.5 dB) | chime playback volume |
+| `CHIME_VER` | `"v4-updown"` | bump to re-render cached chimes |
+| `BUFFER_SECONDS` | `45.0` | rolling mic buffer length |
+| `PREROLL_SECONDS` | `0.30` | audio kept before the level trigger fires |
+| `WAKE_COOLDOWN` | `2.0` s | minimum gap between wakes |
+| `CMD_MAX` | `12.0` s | hard cap on a command recording |
+| `AGENT_KEY` | `agent:main:voice` | agent session (env `PUDGY_AGENT_SESSION`) |
+
+## Troubleshooting
+
+**No chime / chime silent**
+
+```
+ls -l state/voice/chime-*.wav state/voice/chime-*.wav.version
+ffmpeg -hide_banner -i state/voice/chime-up.wav -af volumedetect -f null - 2>&1 | grep mean_volume
+sg audio -c "aplay -l"        # is the M1A still hw:1,0?
+make chime                    # force re-render + play
+```
+
+Chimes play through the **ffmpeg → alsa** path (`play(..., raw=False)`), not
+`aplay`: the M1A would intermittently swallow aplay clips. Very short clips
+also need `apad` to drain the buffer.
+
+**Commands get lost / truncated**
+
+Check `command: speech=...s peak=...dBFS` lines in `state/voice/listen.log`. A
+`speech=0.0s` with a plausible peak means the buffer offsets drifted (MicBuffer
+`mark()`/`next_chunks()` are the only source of truth — do not read the mic
+inline anywhere). Low peak ⇒ wrong card or muted mic.
+
+**Chime late**
+
+`warm` the model at startup (already done in `run()`); whisper is loaded once,
+`base.en` int8 on CPU, ~0.65 s per check. Long segments delay the chime —
+`SEG_END_SILENCE` trades latency for completeness.
+
+**Follow-up window never opens / always opens**
+
+`needs_followup()` is a pure text heuristic; `followup needed: True/False`
+lines in the log are the ground truth. No extra model call is made.
+
+**Unit fails to start**
+
+```
+journalctl --user -u pudgy-voice -n 50 --no-pager
+tail -20 state/voice/run.out
+```
+
+Fallback that always worked manually (stop the unit first):
+
+```
+cd ~/.openclaw/workspace-pudgy-speaker
+setsid nohup /usr/bin/python3 -u pudgy_voice.py run >> state/voice/run.out 2>&1 &
+```
+
+## External dependency (not in this repo)
+
+`pudgy_voice.py` inserts `~/.openclaw/workspace/scripts` on `sys.path` and
+imports **`nest_say`** for Tagalog detection/translation and the DeepSeek TTS
+fallback (`nest_say.MEDIA_DIR`, `tts()`, `to_mp3()`, `normalize_for_tts()`).
+That path must exist for non-English replies and for the fallback TTS; a
+missing module is logged as `translate skipped: ...` and piper still handles
+English. Python packages used: `vosk`, `faster_whisper`, `numpy`; binaries:
+`arecord`, `aplay`, `sg`, `ffmpeg`, `piper`, `openclaw`.

@@ -1,0 +1,15 @@
+# Runtime state: models, logs, recorded samples, rendered audio (regenerable)
+state/
+
+# Audio artifacts never belong in git
+*.wav
+*.mp3
+
+# Logs / process output
+*.log
+*.out
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
