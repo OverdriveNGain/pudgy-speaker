@@ -271,3 +271,15 @@ class TestNeedsFollowup(unittest.TestCase):
         self.assertFalse(self.pv.needs_followup("Reminder saved for noon."))
         self.assertFalse(self.pv.needs_followup("Okay."))
         self.assertFalse(self.pv.needs_followup(""))
+
+
+# The 2026-12-02 latency additions live in their own module (this file was
+# getting long); importing the classes here keeps
+# `python3 -m unittest tests.test_voice_units` collecting all of them.
+from tests.test_voice_latency import (  # noqa: E402
+    AskWithAckTest, CaptureEndpointTest, FmtTimingTest, NeedsMoreSpeechTest)
+
+# Referenced so pyflakes stays clean; unittest collects them because they are
+# bound in this module's namespace (that is what loadTestsFromModule scans).
+_EXTRA_TEST_CASES = (NeedsMoreSpeechTest, FmtTimingTest, AskWithAckTest,
+                     CaptureEndpointTest)

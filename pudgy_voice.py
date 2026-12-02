@@ -6,9 +6,14 @@ Flow (all local except the DeepSeek TTS fallback):
     -> level gate cuts a speech segment on 0.35s of silence
     -> whisper tiny.en decides "is this a wake phrase"
     -> ascending chime  -> capture the command
-    -> ack chime -> `openclaw agent --session-key ... --json` -> piper TTS out
+    -> ack chime *while* `openclaw agent --session-key ... --json` runs
+    -> piper TTS out (always after the ack has finished)
     -> if the reply invites an answer: 4s follow-up window (no wake word needed)
        closing silently with the descending chime.
+
+Every turn ends with one `timing: close=... wake=... chime=... cmd=...
+cmd_dec=... ack=... agent=... tts=... play=...` line in the log (2026-12-02),
+so the next latency change is measurable instead of argued about.
 
 Every ALSA call runs through `sg audio -c ...` (the unit needs no Group=audio).
 
@@ -36,6 +41,7 @@ import threading
 import time
 import wave
 from collections import deque
+from typing import NamedTuple
 
 # Everything runtime lives inside this repo; `state/` is gitignored.
 REPO = os.path.dirname(os.path.abspath(__file__))
@@ -93,7 +99,14 @@ AGENT_KEY = os.environ.get("PUDGY_AGENT_SESSION", "agent:main:voice")
 SILENCE_RMS = 0.012     # ~ -38 dBFS
 CMD_MIN_SPEECH = 0.35   # seconds of speech before a command counts
 CMD_MAX = 12.0
-CMD_END_SILENCE = 2.0
+# 2.0s was very conservative (Alexa-class endpointing is ~0.6-1.0s). The gate
+# decodes at CMD_END_SILENCE and, when the transcript looks unfinished, holds
+# open up to CMD_END_SILENCE_MAX and re-decodes once (Jeremy 2026-12-02).
+CMD_END_SILENCE = 1.2
+CMD_END_SILENCE_MAX = 2.8
+# NB: both silence constants are compared against a counter that grows in whole
+# CHUNK steps (0.125s), so the *effective* cut is the first multiple of 0.125 at
+# or above the constant: 0.35 -> 0.375s, 0.30 -> 0.375s, 0.25 -> 0.250s.
 SEG_END_SILENCE = 0.35   # silence that ends a speech segment (was 0.55)
 FOLLOWUP_WINDOW = 4.0    # Jeremy 2026-12-02: 4s to start a follow-up turn
 WAKE_COOLDOWN = 2.0
@@ -101,6 +114,15 @@ SENTENCE_GAP = 0.30      # silence between spoken sentences (Jeremy 2026-12-02)
 PREROLL_SECONDS = 0.30   # audio kept before the level trigger
 BUFFER_SECONDS = 45.0    # rolling mic buffer (transcribe/chime windows live here)
 LOG_MAX_BYTES = 5 * 1024 * 1024   # rotate listen.log once it passes this
+
+# Words a command cannot plausibly end on: hearing one means whisper only got
+# part of the sentence (usually because the user paused mid-phrase).
+INCOMPLETE_TAIL = frozenset((
+    "a", "an", "the", "to", "for", "with", "my", "your", "of", "in", "on",
+    "at", "and", "but", "or", "so", "because", "if", "when", "then", "than",
+    "from", "about", "is", "are", "was", "were", "do", "does", "did", "can",
+    "could", "would", "should", "that", "this", "please", "just",
+))
 
 # Reply-text heuristic (Jeremy 2026-12-02, option 5a) deciding whether Pudgy's
 # answer invites another spoken turn without the wake word.
@@ -346,6 +368,24 @@ def chime(direction: str = "up") -> int:
     return play(ensure_chime(direction), volume=CHIME_VOLUME, raw=False)
 
 
+def needs_more_speech(text: str) -> bool:
+    """True when a command transcript looks cut off (Jeremy 2026-12-02).
+
+    Used by the endpoint guard: `CMD_END_SILENCE` dropped 2.0 -> 1.2s, so at the
+    gate the transcript is checked for an implausible ending -- a dangling
+    connector/stopword ("set a timer for") or a trailing comma/hyphen. Empty
+    text is NOT incomplete: there is nothing to salvage, and holding the mic
+    open on room noise would only add latency.
+    """
+    t = (text or "").strip()
+    if not t:
+        return False
+    if t[-1] in ",-":
+        return True
+    words = re.findall(r"[a-z']+", t.lower())
+    return bool(words) and words[-1] in INCOMPLETE_TAIL
+
+
 def needs_followup(text: str) -> bool:
     """True when Pudgy's reply invites another spoken turn (Jeremy 2026-12-02).
 
@@ -359,6 +399,22 @@ def needs_followup(text: str) -> bool:
     if "?" in t[-120:]:
         return True
     return any(p in t for p in FOLLOWUP_PHRASES)
+
+
+TIMING_ORDER = ("close", "wake", "chime", "cmd", "cmd_dec", "ack", "agent",
+                "overlap", "tts", "play")
+
+
+def fmt_timing(parts: dict[str, float], tag: str = "") -> str:
+    """One terse timing line, e.g. `timing: close=0.35 wake=0.31 chime=1.30`.
+
+    Known keys keep a fixed order so consecutive turns can be diffed by eye;
+    unknown keys are appended alphabetically. Seconds, two decimals.
+    """
+    known = [k for k in TIMING_ORDER if k in parts]
+    extra = sorted(k for k in parts if k not in TIMING_ORDER)
+    body = " ".join(f"{k}={parts[k]:.2f}" for k in known + extra)
+    return f"timing{tag}: {body}".rstrip()
 
 
 def piper_wav(text: str, out_wav: str) -> bool:
@@ -435,11 +491,16 @@ def synthesize(text: str, out_wav: str) -> bool:
         return piper_wav(text, out_wav)
 
 
-def speak(text: str) -> None:
-    """English-only out: piper (neutral US accent), DeepSeek TTS as fallback."""
+def speak(text: str, timing: dict[str, float] | None = None) -> None:
+    """English-only out: piper (neutral US accent), DeepSeek TTS as fallback.
+
+    `timing` (optional) collects the render ("tts", up to the first audio) and
+    playback ("play") seconds for the per-turn timing line.
+    """
     os.makedirs(STATE, exist_ok=True)
     spoken = text
     sys.path.insert(0, os.path.join(WS, "scripts"))
+    t_render = time.perf_counter()
     try:
         import nest_say
         if nest_say.looks_tagalog(spoken):
@@ -447,8 +508,14 @@ def speak(text: str) -> None:
             log(f"spoken (translated): {spoken[:120]!r}")
     except Exception as exc:
         log(f"translate skipped: {exc}")
-    if synthesize(spoken, os.path.join(STATE, "tts.wav")):
-        play(os.path.join(STATE, "tts.wav"))
+    wav = os.path.join(STATE, "tts.wav")
+    if synthesize(spoken, wav):
+        if timing is not None:
+            timing["tts"] = time.perf_counter() - t_render
+        t_play = time.perf_counter()
+        play(wav)
+        if timing is not None:
+            timing["play"] = time.perf_counter() - t_play
         return
     sys.path.insert(0, os.path.join(WS, "scripts"))
     import nest_say
@@ -461,12 +528,57 @@ def speak(text: str) -> None:
         spoken = nest_say.translate_to_english(spoken)
     nest_say.tts(spoken, "tide", wav)
     nest_say.to_mp3(wav, mp3)
+    if timing is not None:
+        timing["tts"] = time.perf_counter() - t_render
+    t_play = time.perf_counter()
     play(mp3)
+    if timing is not None:
+        timing["play"] = time.perf_counter() - t_play
     for p in (wav, mp3):
         try:
             os.unlink(p)
         except OSError:
             pass
+
+
+def ask_with_ack(text: str, timing: dict[str, float] | None = None) -> str:
+    """Ask the agent *while* the ack chime plays (Jeremy 2026-12-02).
+
+    The ack used to play to completion (~1.0s) before `ask_agent()` was even
+    started, so it was pure added latency on every round. Now the agent call
+    runs in a thread and the chime plays in the foreground; both must finish
+    before the caller speaks, so the ack is still always heard before any TTS.
+
+    `timing` collects "ack", "agent" and "overlap" (the part that was hidden)
+    for the per-turn timing line.
+    """
+    box: dict[str, object] = {}
+
+    def work() -> None:
+        t = time.perf_counter()
+        try:
+            box["reply"] = ask_agent(text)
+        except BaseException as exc:      # re-raised in the caller's thread
+            box["error"] = exc
+        finally:
+            box["agent"] = time.perf_counter() - t
+
+    th = threading.Thread(target=work, daemon=True, name="agent-call")
+    th.start()
+    t_ch = time.perf_counter()
+    rc = chime("ack")
+    ack_s = time.perf_counter() - t_ch
+    th.join()
+    log(f"ack played (rc={rc}, {int(ack_s * 1000)}ms)")
+    err = box.get("error")
+    if err is not None:
+        raise err  # type: ignore[misc]
+    if timing is not None:
+        agent_s = float(box.get("agent", 0.0))  # type: ignore[arg-type]
+        timing["ack"] = ack_s
+        timing["agent"] = agent_s
+        timing["overlap"] = min(ack_s, agent_s)
+    return str(box.get("reply") or "")
 
 
 def ask_agent(text: str, timeout: float = 180.0) -> str:
@@ -553,19 +665,42 @@ def _scan_levels(audio: bytes) -> tuple[float, float]:
     return speech, silence
 
 
+class Capture(NamedTuple):
+    """One command capture: the transcript plus the timings the log needs."""
+
+    text: str
+    speech: float      # seconds of audio above the level gate
+    decode: float      # whisper seconds spent inside this capture
+    waited: float      # wall seconds from `start` to giving up
+    extended: bool     # the endpoint guard held the gate open for a re-decode
+
+
 def capture_command(mic: "MicBuffer", start: int, preseed: bytes = b"",
-                    followup: bool = False) -> str:
-    """Collect audio from absolute offset `start` until silence; transcribe it.
+                    followup: bool = False) -> Capture:
+    """Collect audio from absolute offset `start` until speech ends; transcribe.
 
     `preseed` is speech already buffered before this call (e.g. spoken while
     whisper was transcribing the wake phrase) and is transcribed together with
-    the live audio. Returns '' when nothing was said.
+    the live audio. Returns an empty Capture when nothing was said.
+
+    Endpoint guard (Jeremy 2026-12-02): the gate closes after
+    `CMD_END_SILENCE` of silence, but the transcript is decoded right there and
+    checked with `needs_more_speech()`. A dangling ending ("...for", "...and")
+    keeps the gate open to `CMD_END_SILENCE_MAX` and re-decodes exactly once,
+    accepting whatever comes back. No chime is ever played from in here: the ack
+    must not bleed into the far-field mic while audio is still being captured.
     """
     audio = bytearray(preseed)
     speech, silence = _scan_levels(preseed)
     peak = _level(preseed) if preseed else 0.0
     cursor = start
     started = time.time()
+    deadline = started + CMD_MAX
+    gate = CMD_END_SILENCE
+    decode_total = 0.0
+    extended = False
+    decoded = False
+    text = ""
     while True:
         pairs = mic.next_chunks(cursor)
         if not pairs:
@@ -573,7 +708,7 @@ def capture_command(mic: "MicBuffer", start: int, preseed: bytes = b"",
                 break
             if followup and speech == 0 and time.time() - started > FOLLOWUP_WINDOW:
                 break
-            if time.time() - started > CMD_MAX:
+            if time.time() > deadline:
                 break
             mic.wait(cursor, 0.05)
             continue
@@ -587,17 +722,34 @@ def capture_command(mic: "MicBuffer", start: int, preseed: bytes = b"",
                 silence = 0.0
             else:
                 silence += CHUNK / (RATE * 2)
-        if speech >= CMD_MIN_SPEECH and silence >= CMD_END_SILENCE:
+        if time.time() > deadline:
             break
-        if time.time() - started > CMD_MAX:
-            break
-    text = whisper_text(bytes(audio)) if speech > 0 else ""
+        if speech < CMD_MIN_SPEECH or silence < gate:
+            continue
+        # Gate reached: decode now and decide whether the sentence really ended.
+        t_dec = time.perf_counter()
+        text = whisper_text(bytes(audio)) if speech > 0 else ""
+        decode_total += time.perf_counter() - t_dec
+        decoded = True
+        if not extended and silence < CMD_END_SILENCE_MAX \
+                and needs_more_speech(text):
+            extended = True
+            gate = CMD_END_SILENCE_MAX
+            continue
+        break
+    if speech > 0 and not decoded:
+        t_dec = time.perf_counter()
+        text = whisper_text(bytes(audio))
+        decode_total += time.perf_counter() - t_dec
+    waited = time.time() - started
     db = 20 * math.log10(peak) if peak > 0 else -90.0
     if followup:
-        log(f"followup: peak={db:.1f} dBFS text={text!r}")
+        log(f"followup: peak={db:.1f} dBFS speech={speech:.1f}s "
+            f"dec={decode_total:.2f}s ext={int(extended)} text={text!r}")
     else:
-        log(f"command: speech={speech:.1f}s peak={db:.1f} dBFS text={text!r}")
-    return text
+        log(f"command: speech={speech:.1f}s peak={db:.1f} dBFS "
+            f"dec={decode_total:.2f}s ext={int(extended)} text={text!r}")
+    return Capture(text, speech, decode_total, waited, extended)
 
 
 def _whisper(name: str = CMD_MODEL_NAME):
@@ -667,7 +819,14 @@ def run(seconds: float | None = None, once: bool = False) -> int:
     """
     for direction in ("up", "down", "ack"):
         ensure_chime(direction)   # render all three up front, not on first use
-    _whisper()   # warm the model so the first real utterance is not slow
+    # Warm BOTH models: the wake path uses tiny.en and commands use base.en, so
+    # warming only the default left the first wake after every restart paying a
+    # cold base.en load (~0.5s) for no reason (Jeremy 2026-12-02).
+    t_warm = time.perf_counter()
+    for name in (WAKE_MODEL_NAME, CMD_MODEL_NAME):
+        _whisper(name)
+    log(f"whisper: warmed {WAKE_MODEL_NAME} + {CMD_MODEL_NAME} "
+        f"in {time.perf_counter() - t_warm:.2f}s")
     proc = open_mic()
     mic = MicBuffer(proc).start()
     log(f"run: started (agent={AGENT_KEY})")
@@ -680,6 +839,7 @@ def run(seconds: float | None = None, once: bool = False) -> int:
     seg_start: int | None = None
     seg_bytes = 0
     silence = 0.0
+    seg_voice_at = 0.0      # wall clock of the last above-gate chunk in a segment
     try:
         while True:
             if seconds and time.time() - t0 > seconds:
@@ -706,9 +866,14 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                         seg_bytes = cursor - seg_start
                         preroll = []
                         silence = 0.0
+                        seg_voice_at = time.time()
                     continue
                 seg_bytes = cursor - seg_start
-                silence = 0.0 if lvl > SILENCE_RMS else silence + CHUNK / (RATE * 2)
+                if lvl > SILENCE_RMS:
+                    silence = 0.0
+                    seg_voice_at = time.time()
+                else:
+                    silence += CHUNK / (RATE * 2)
                 too_long = seg_bytes >= int(RATE * 2 * 8)
                 if silence < SEG_END_SILENCE and not too_long:
                     continue
@@ -716,7 +881,10 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                 segment = mic.blob(seg_start, seg_end)
                 seg_start = None
                 preroll = []
+                close_s = time.time() - seg_voice_at if seg_voice_at else 0.0
+                t_dec = time.perf_counter()
                 text = whisper_text(segment, fast=True)
+                wake_dec = time.perf_counter() - t_dec
                 if not text:
                     continue
                 if time.time() - last_wake < WAKE_COOLDOWN:
@@ -732,15 +900,19 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                     # said while whisper decoded is still buffered and becomes the
                     # command; audio recorded during the chime itself is skipped.
                     chime_from = mic.mark()
+                    t_ch = time.perf_counter()
                     rc = chime("up")
+                    chime_s = time.perf_counter() - t_ch
                     chime_to = mic.mark()
-                    log(f"chime played (up, rc={rc})")
+                    log(f"chime played (up, rc={rc}, {int(chime_s * 1000)}ms)")
                     command = strip_wake(text)
                     if len(command.split()) >= 2:
                         log(f"command (same breath): {command!r}")
+                        cap = Capture(command, 0.0, 0.0, 0.0, False)
                     else:
                         pre = mic.blob(seg_end, chime_from)
-                        command = capture_command(mic, chime_to, preseed=pre)
+                        cap = capture_command(mic, chime_to, preseed=pre)
+                        command = cap.text
                     cursor = mic.mark()
                     if not command:
                         # Wake word followed by nothing: the user cancelled, so the
@@ -750,14 +922,19 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                         continue
                     turn = command
                     round_no = 0
+                    timing = {"close": close_s, "wake": wake_dec,
+                              "chime": chime_s, "cmd": cap.waited,
+                              "cmd_dec": cap.decode}
                     while turn:
                         round_no += 1
                         tag = "" if round_no == 1 else f" [{round_no}]"
-                        chime("ack")
-                        reply = ask_agent(turn)
+                        # Ack chime and agent call overlap (see ask_with_ack);
+                        # the ack has finished before speak() is reached.
+                        reply = ask_with_ack(turn, timing)
                         log(f"reply{tag}: {reply[:160]!r}")
                         if reply:
-                            speak(speakable(reply))
+                            speak(speakable(reply), timing)
+                        log(fmt_timing(timing, tag))
                         listen = needs_followup(reply)
                         log(f"followup needed{tag}: {listen}")
                         if not listen:
@@ -765,8 +942,10 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                         # Window opens silently (a reply ending is cue enough);
                         # only a silent close gets the descending tone.
                         cursor = mic.mark()
-                        turn = capture_command(mic, cursor, followup=True)
+                        cap = capture_command(mic, cursor, followup=True)
                         cursor = mic.mark()
+                        turn = cap.text
+                        timing = {"cmd": cap.waited, "cmd_dec": cap.decode}
                         if not turn:
                             log(f"followup{tag}: nothing within {FOLLOWUP_WINDOW:.0f}s")
                             chime("down")
