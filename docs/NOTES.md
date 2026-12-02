@@ -94,9 +94,26 @@ Measured (this box, 4 cores, live loop running, TV talk in the room):
   0.50 s, mean 0.83 s (contended; ~0.3 s when idle). `base.en` beam 5 + VAD on 29
   saved segments: median 0.98 s, mean 2.9 s (a few long clips with whisper's
   temperature fallback dominate the mean).
-- Fixed savings: gap 1 unchanged 0.375 s + wake decode. Gap 2: trailing silence
-  2.0 -> 1.2 s (0.8 s) and ack 1.0 s folded into the agent call (~1.0 s), so
-  ~1.8 s per reply, before any model change.
+- Chime lengths (from the cached wavs): `up` 1.30 s, `ack` 1.00 s, `down`
+  0.58 s. Measured `ack` playback through `chime()` is 1.32 s (ffmpeg spawn +
+  `apad` drain included).
+- Real `ask_with_ack()` round against the live agent: `ack=1.32 agent=7.53
+  overlap=1.32` - the ack was completely hidden under the agent call. Before
+  this change those 1.32 s were serial.
+- piper render (serial, sentence by sentence, then played): 1.90 s for one
+  sentence, 3.97 s for two on this box while the loop was decoding. That is now
+  the **largest remaining gap-2 component**.
+- Fixed savings: gap 1 unchanged (0.375 s + wake decode). Gap 2: trailing
+  silence 2.0 -> 1.2 s (0.8 s) + ack folded into the agent call (1.32 s
+  measured) = **~2.1 s per reply**, before any model change.
+- End-to-end caveat: the M1A's echo cancellation (plus far-field gating) means
+  audio injected through the speaker does not reach the mic, so a full
+  wake-to-reply number has to come from a human saying the wake phrase and
+  reading the `timing:` line. Components above are measured, not estimated.
+
+Next lever (not done here): render and play sentence 1 while sentence 2 is still
+rendering. `speak()` currently renders the whole reply, then plays it, so a
+two-sentence answer pays ~4 s of silence before the first word.
 
 Deliberately NOT changed:
 
