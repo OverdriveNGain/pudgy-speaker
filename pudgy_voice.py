@@ -51,6 +51,8 @@ CHIME = CHIME_UP            # legacy alias: the wake chime is the ascending one
 CHIME_VER = "v5-ack"     # bump whenever a chime recipe changes
 CHIME_VOLUME = 0.6          # -4.5 dB, Jeremy 2026-12-02: 20% perceived quieter
 CARD = "hw:1,0"
+WAKE_MODEL_NAME = "tiny.en"   # wake check (fast)
+CMD_MODEL_NAME = "base.en"   # command transcription (accurate)
 RATE = 16000
 PIPER = os.path.join(STATE, "piper", "en_US-ryan-medium.onnx")
 CHUNK = 4000          # 125 ms of 16k mono s16
@@ -61,6 +63,7 @@ WAKE_WORDS = ("hey pudgy", "okay pudgy", "hi pudgy")
 # So a grammar hit is only a CANDIDATE: the last few seconds are re-transcribed
 # with the free (unrestricted) recognizer and must contain one of these tokens.
 WAKE_VERIFY = ("pudgy", "pudgie", "pudge", "pudgi", "budgy", "budgie",
+               "paji", "pajee", "pajima", "pujee", "pudguru", "pudgee",
                "pud you", "pud u", "put your", "puddy", "puddi", "budge",
                "fudgy", "fudge", "budget", "pudg", "pooja", "puggy")
 # whisper hears "pudgy" as all sorts of things on a far-field mic (fudgy,
@@ -591,16 +594,20 @@ def capture_command(mic: "MicBuffer", start: int, preseed: bytes = b"",
     return text
 
 
-def _whisper():
-    """Cached local faster-whisper model (base.en, int8 CPU). ~0.65s per check."""
+def _whisper(name: str = CMD_MODEL_NAME):
+    """Cached local faster-whisper model, int8 CPU.
+
+    Wake checks use the small `tiny.en` (about 0.3s vs 0.6s measured on Jeremy's
+    own samples, 2026-12-02); command transcripts keep `base.en` for accuracy.
+    """
     global _WHISPER
-    if _WHISPER is None:
+    if name not in _WHISPER:
         from faster_whisper import WhisperModel
-        _WHISPER = WhisperModel("base.en", device="cpu", compute_type="int8")
-    return _WHISPER
+        _WHISPER[name] = WhisperModel(name, device="cpu", compute_type="int8")
+    return _WHISPER[name]
 
 
-_WHISPER = None
+_WHISPER: dict[str, object] = {}
 
 
 def whisper_text(raw: bytes, fast: bool = False) -> str:
@@ -614,9 +621,11 @@ def whisper_text(raw: bytes, fast: bool = False) -> str:
         return ""
     audio = np.frombuffer(raw[: len(raw) - (len(raw) % 2)], dtype=np.int16)
     audio = audio.astype(np.float32) / 32768.0
-    kwargs = dict(beam_size=1, vad_filter=False) if fast else dict(
-        beam_size=5, vad_filter=True)
-    segs, _ = _whisper().transcribe(audio, language="en", **kwargs)
+    if fast:
+        model, kwargs = _whisper(WAKE_MODEL_NAME), dict(beam_size=1, vad_filter=False)
+    else:
+        model, kwargs = _whisper(CMD_MODEL_NAME), dict(beam_size=5, vad_filter=True)
+    segs, _ = model.transcribe(audio, language="en", **kwargs)
     return " ".join(s.text for s in segs).strip()
 
 

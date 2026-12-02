@@ -112,6 +112,8 @@ that invites another turn reopens the window.
 | `CMD_END_SILENCE` | `2.0` s | silence that ends a captured command |
 | `FOLLOWUP_WINDOW` | `4.0` s | time to start a follow-up turn |
 | `CHIME_VOLUME` | `0.6` (−4.5 dB) | chime playback volume |
+| `WAKE_MODEL_NAME` | `tiny.en` | model used for the wake check (fast). Command transcripts stay on `base.en` |
+| `CMD_MODEL_NAME` | `base.en` | model used for command transcription |
 | `CHIME_VER` | `"v4-updown"` | bump to re-render cached chimes |
 | `BUFFER_SECONDS` | `45.0` | rolling mic buffer length |
 | `PREROLL_SECONDS` | `0.30` | audio kept before the level trigger fires |
