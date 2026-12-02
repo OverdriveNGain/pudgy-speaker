@@ -918,6 +918,11 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                         # Wake word followed by nothing: the user cancelled, so the
                         # descending tone closes the turn (Jeremy 2026-12-02).
                         log("command: empty, request cancelled")
+                        # Still log gap 1 (close + wake decode + chime), otherwise a
+                        # cancelled wake is the one turn type with no timing data.
+                        log(fmt_timing({"close": close_s, "wake": wake_dec,
+                                        "chime": chime_s, "cmd": cap.waited,
+                                        "cmd_dec": cap.decode}, " (cancelled)"))
                         log(f"cancel chime played (down, rc={chime('down')})")
                         continue
                     turn = command
