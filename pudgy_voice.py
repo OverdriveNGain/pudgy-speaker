@@ -747,8 +747,8 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                     log(f"followup needed{tag}: {listen}")
                     if not listen:
                         break
-                    # Ascending chime opens the window, descending closes it.
-                    chime("up")
+                    # Window opens silently (a reply ending is cue enough);
+                    # only a silent close gets the descending tone.
                     cursor = mic.mark()
                     turn = capture_command(mic, cursor, followup=True)
                     cursor = mic.mark()
