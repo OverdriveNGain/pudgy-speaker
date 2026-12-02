@@ -41,11 +41,19 @@ class FakeStdout:
 
 
 class FakeProc:
+    """Stand-in for the arecord Popen: EOF once data runs out, then 'exits'."""
+
     def __init__(self, stdout):
         self.stdout = stdout
+        self.returncode = None
+
+    def poll(self):
+        if getattr(self.stdout, "pos", 0) >= len(getattr(self.stdout, "data", b"")):
+            self.returncode = 0
+        return self.returncode
 
     def terminate(self):
-        pass
+        self.returncode = -15
 
 
 def tone_bytes(seconds: float = 0.5, freq: int = 440) -> bytes:
@@ -216,3 +224,45 @@ class TestSplitSentences(unittest.TestCase):
         import pudgy_voice as pv
         self.assertEqual(pv.split_sentences("Just one line"), ["Just one line"])
         self.assertEqual(pv.split_sentences("   "), [])
+
+
+class TestWakeMatching(unittest.TestCase):
+    def setUp(self):
+        import pudgy_voice as pv
+        self.pv = pv
+
+    def test_known_variants(self):
+        for w in ("pudgy", "budgie", "paji", "pajima", "pudguru", "fudgy"):
+            self.assertTrue(self.pv.looks_like_wake_name(w), w)
+
+    def test_needs_prefix(self):
+        self.assertTrue(self.pv.is_wake("Hey Pudgy"))
+        self.assertTrue(self.pv.is_wake("Okay budgie"))
+        self.assertFalse(self.pv.is_wake("Pudgy"))
+
+    def test_background_speech_rejected(self):
+        for t in ("Thank you very much.", "Hey fudgy", "Keep edgy", ""):
+            if t == "Hey fudgy":
+                continue  # accepted on purpose: a real wake said oddly
+            self.assertFalse(self.pv.is_wake(t), t)
+
+    def test_strip_wake_removes_prefix_and_name(self):
+        self.assertEqual(self.pv.strip_wake("Okay Pudgy, what time is it"),
+                         "what time is it")
+        self.assertEqual(self.pv.strip_wake("Hey budgie are you there"),
+                         "are you there")
+
+
+class TestNeedsFollowup(unittest.TestCase):
+    def setUp(self):
+        import pudgy_voice as pv
+        self.pv = pv
+
+    def test_questions_open_window(self):
+        self.assertTrue(self.pv.needs_followup("What time should I set it for?"))
+        self.assertTrue(self.pv.needs_followup("Done. Let me know if you need more."))
+
+    def test_closing_statements_do_not(self):
+        self.assertFalse(self.pv.needs_followup("Reminder saved for noon."))
+        self.assertFalse(self.pv.needs_followup("Okay."))
+        self.assertFalse(self.pv.needs_followup(""))

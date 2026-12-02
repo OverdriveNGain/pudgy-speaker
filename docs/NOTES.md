@@ -45,3 +45,15 @@
 - Spoken fillers removed entirely; a new `ack` chime (1046 Hz twice, no pitch change, same 0.70 s
   spacing as the chime notes) plays before every reply, follow-up rounds included.
 - Filler wav directory deleted. `CHIME_VER` bumped to v5-ack so cached tones re-render.
+
+## 2026-12-02 cleanup pass
+- Dropped the dead vosk path (MODEL/_recognizer; `record` now uses whisper), plus unused
+  WAKE_WORDS, whisper_verify, FILLER_DIR, the CHIME alias, and the random import.
+- One shared `looks_like_wake_name()` now backs both is_wake() and strip_wake(), so the two
+  cannot drift apart again.
+- All three chimes render at startup instead of lazily on first use.
+- Mic death is detected (arecord exit) and run() exits so systemd restarts it, instead of
+  sitting active but deaf.
+- Per-turn try/except: one bad turn logs a traceback and returns to wake mode instead of
+  killing the loop.
+- listen.log rotates at 5 MB into listen.log.1.
