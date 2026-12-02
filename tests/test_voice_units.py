@@ -204,3 +204,15 @@ class StripWakeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSplitSentences(unittest.TestCase):
+    def test_splits_on_punctuation(self):
+        import pudgy_voice as pv
+        got = pv.split_sentences("Okay, no problem. Any more? Yes!")
+        self.assertEqual(got, ["Okay, no problem.", "Any more?", "Yes!"])
+
+    def test_single_sentence_and_empty(self):
+        import pudgy_voice as pv
+        self.assertEqual(pv.split_sentences("Just one line"), ["Just one line"])
+        self.assertEqual(pv.split_sentences("   "), [])

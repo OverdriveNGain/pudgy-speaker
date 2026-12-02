@@ -91,6 +91,7 @@ CMD_END_SILENCE = 2.0
 SEG_END_SILENCE = 0.55   # silence that ends a speech segment
 FOLLOWUP_WINDOW = 4.0    # Jeremy 2026-12-02: 4s to start a follow-up turn
 WAKE_COOLDOWN = 2.0
+SENTENCE_GAP = 0.30      # silence between spoken sentences (Jeremy 2026-12-02)
 PREROLL_SECONDS = 0.30   # audio kept before the level trigger
 BUFFER_SECONDS = 45.0    # rolling mic buffer (transcribe/chime windows live here)
 
@@ -335,6 +336,67 @@ def piper_wav(text: str, out_wav: str) -> bool:
     return res.returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 1000
 
 
+def split_sentences(text: str) -> list[str]:
+    """Split a spoken reply on . ! ? boundaries."""
+    parts = re.split(r"(?<=[.!?])\s+", (text or "").strip())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _silence_wav(path: str, seconds: float, rate: int) -> bool:
+    try:
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(b"\x00\x00" * int(rate * seconds))
+    except Exception:
+        return False
+    return True
+
+
+def synthesize(text: str, out_wav: str) -> bool:
+    """Render text to one wav with an audible gap between sentences.
+
+    Jeremy 2026-12-02: piper leaves only ~0.12s between sentences, which made
+    replies sound like one rushed run-on line. Each sentence is rendered on its
+    own and joined with SENTENCE_GAP seconds of real silence instead.
+    """
+    parts = split_sentences(text)
+    if len(parts) <= 1:
+        return piper_wav(text, out_wav)
+    tmp = os.path.join(STATE, "parts")
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        os.makedirs(tmp, exist_ok=True)
+        files: list[str] = []
+        gap = os.path.join(tmp, "gap.wav")
+        for i, part in enumerate(parts):
+            piece = os.path.join(tmp, f"p{i}.wav")
+            if not piper_wav(part, piece):
+                return piper_wav(text, out_wav)
+            if i == 0:
+                with wave.open(piece) as w:
+                    rate = w.getframerate()
+                if not _silence_wav(gap, SENTENCE_GAP, rate):
+                    return piper_wav(text, out_wav)
+            files.append(piece)
+            if i < len(parts) - 1:
+                files.append(gap)
+        lst = os.path.join(tmp, "list.txt")
+        with open(lst, "w") as fh:
+            for f in files:
+                fh.write(f"file '{f}'\n")
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "concat",
+             "-safe", "0", "-i", lst, "-c", "copy", "-y", out_wav])
+        ok = res.returncode == 0 and os.path.getsize(out_wav) > 1000
+        log(f"synthesize: {len(parts)} sentences, gap={SENTENCE_GAP}s, ok={ok}")
+        return ok
+    except Exception as exc:
+        log(f"synthesize failed ({exc}), single-pass fallback")
+        return piper_wav(text, out_wav)
+
+
 def speak(text: str) -> None:
     """English-only out: piper (neutral US accent), DeepSeek TTS as fallback."""
     os.makedirs(STATE, exist_ok=True)
@@ -347,7 +409,7 @@ def speak(text: str) -> None:
             log(f"spoken (translated): {spoken[:120]!r}")
     except Exception as exc:
         log(f"translate skipped: {exc}")
-    if piper_wav(spoken, os.path.join(STATE, "tts.wav")):
+    if synthesize(spoken, os.path.join(STATE, "tts.wav")):
         play(os.path.join(STATE, "tts.wav"))
         return
     sys.path.insert(0, os.path.join(WS, "scripts"))
