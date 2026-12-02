@@ -21,6 +21,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pudgy_voice as pv  # noqa: E402
 
+# Same guard as the main test module: standalone runs of this file must not
+# write fake `command:`/`mic:` lines into the live listen.log.
+if getattr(pv, "LOG", "").endswith("listen.log"):
+    import tempfile
+    pv.LOG = tempfile.NamedTemporaryFile(delete=False, suffix=".log").name
+
 
 def tone_bytes(seconds: float, freq: int = 440) -> bytes:
     """Synthetic s16 mono tone (same idea as the main test module's helper)."""
