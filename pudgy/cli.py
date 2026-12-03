@@ -78,7 +78,10 @@ def _make_common_parser(*, suppress_defaults: bool) -> argparse.ArgumentParser:
     common.add_argument(
         "--device",
         default=none_default,
-        help='input device: macOS avfoundation spec (:default) or "list"',
+        help=(
+            'audio device: macOS avfoundation (:default, :1), '
+            'Linux ALSA card (hw:1,0, auto), or "list"'
+        ),
     )
     common.add_argument(
         "--agent-cmd",
@@ -112,23 +115,93 @@ def _make_common_parser(*, suppress_defaults: bool) -> argparse.ArgumentParser:
     return common
 
 
+_CLI_EPILOG: str = """\
+modes & assets:
+  bare invocation    interactive dev dashboard (keys: q quit, l filter, d dump, r reset, ? help)
+  run / --headless   plain stdout/log loop for systemd (never imports curses)
+  flags              common flags work either before or after a subcommand
+  config precedence  CLI flags > PUDGY_* env vars > pudgy.toml > defaults
+  bundled/tracked    Silero VAD auto-loads from faster-whisper; custom ONNX wake models
+                     auto-load from models/wake/ (e.g. pudgy.onnx) and state/voice/wake/
+
+examples:
+  pudgy_voice.py --mock-agent                offline dev UI with canned agent replies
+  pudgy_voice.py --barge-in run --once       single headless turn with voice barge-in
+  pudgy_voice.py doctor                      preflight check of audio, VAD, wake, and TTS
+  pudgy_voice.py stats --days 7              wake hit rate and latency summary
+"""
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI parser; bare invocation starts the dev dashboard."""
     root_common = _make_common_parser(suppress_defaults=False)
     sub_common = _make_common_parser(suppress_defaults=True)
-    ap = argparse.ArgumentParser(description="Pudgy local voice loop (M1A)", parents=[root_common])
+    ap = argparse.ArgumentParser(
+        description="Pudgy local voice loop (M1A)",
+        epilog=_CLI_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        parents=[root_common],
+    )
     sub = ap.add_subparsers(dest="cmd", required=False)
-    p_run = sub.add_parser("run", parents=[sub_common], help="plain loop (alias for --headless)")
-    p_run.add_argument("--seconds", type=float, default=None)
-    p_run.add_argument("--once", action="store_true")
-    p_rec = sub.add_parser("record", parents=[sub_common])
-    p_rec.add_argument("--seconds", type=float, default=4.0)
-    p_say = sub.add_parser("say", parents=[sub_common])
-    p_say.add_argument("text")
-    sub.add_parser("chime", parents=[sub_common])
-    sub.add_parser("doctor", parents=[sub_common], help="check binaries, models, and audio")
-    p_stats = sub.add_parser("stats", parents=[sub_common], help="summarize listen.log metrics")
-    p_stats.add_argument("--days", type=int, default=None, help="limit to the last N days")
+
+    p_run = sub.add_parser(
+        "run",
+        parents=[sub_common],
+        help="plain headless voice loop (server mode, alias for --headless)",
+        description="Run the plain headless wake/command/reply loop without curses.",
+    )
+    p_run.add_argument(
+        "--seconds",
+        type=float,
+        default=None,
+        help="stop after N seconds (optional)",
+    )
+    p_run.add_argument("--once", action="store_true", help="exit after one completed wake turn")
+
+    p_rec = sub.add_parser(
+        "record",
+        parents=[sub_common],
+        help="record a short mic clip and print level + transcript",
+        description="Capture a short PCM clip to state/voice/cmd.wav and print level/transcript.",
+    )
+    p_rec.add_argument(
+        "--seconds",
+        type=float,
+        default=4.0,
+        help="capture duration in seconds (default: 4.0)",
+    )
+
+    p_say = sub.add_parser(
+        "say",
+        parents=[sub_common],
+        help="speak text through the TTS pipeline",
+        description="Synthesize and play text through Piper (or macOS say / nest_say fallback).",
+    )
+    p_say.add_argument("text", help="text to synthesize and play")
+
+    sub.add_parser(
+        "chime",
+        parents=[sub_common],
+        help="delete, re-render, and play all cached chimes (down, up, ack)",
+        description="Regenerate and play all three cached 48 kHz stereo chimes (down, up, ack).",
+    )
+    sub.add_parser(
+        "doctor",
+        parents=[sub_common],
+        help="run preflight checks on binaries, models, VAD, wake ONNX, and audio",
+        description=(
+            "Verify Python packages, audio backend, ffmpeg, TTS, Silero VAD, and wake ONNX."
+        ),
+    )
+    p_stats = sub.add_parser(
+        "stats",
+        parents=[sub_common],
+        help="summarize wake hit rate, latencies, and rejections from listen.log(.1)",
+        description=(
+            "Parse listen.log (and rotated listen.log.1) for wake, safety, and timing stats."
+        ),
+    )
+    p_stats.add_argument("--days", type=int, default=None, help="limit summary to the last N days")
     return ap
 
 

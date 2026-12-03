@@ -1,98 +1,89 @@
-# Developing the Pudgy voice loop on a MacBook (2026-12-03)
+# Developing Pudgy on macOS (and Offline Dev Workflow)
 
-The server keeps running exactly as before (`pudgy_voice.py run` under systemd,
-Linux ALSA). This page is the laptop workflow: same loop, same tests, same log,
-but on macOS audio through AVFoundation.
+The production server runs `pudgy_voice.py run` under systemd with Linux ALSA.
+This guide covers the local laptop workflow: same `pudgy/` loop, chimes, Silero
+VAD, instant ONNX wake (`models/wake/pudgy.onnx`), and tests, using macOS
+AVFoundation (`ffmpeg`) + `afplay`.
 
 ## 1. What to install
 
 ```bash
-brew install ffmpeg          # capture (avfoundation) + gain/TTS muxing
-brew install piper-tts       # local TTS, or download a release into PATH
+brew install ffmpeg          # microphone capture (avfoundation)
+# brew install piper-tts     # optional on macOS: /usr/bin/say acts as fallback if missing
 ```
 
-Python side (no new dependencies were added for the UI — curses is stdlib):
+Create a virtualenv and install the package + dev tools:
 
 ```bash
-python3 -m pip install faster-whisper numpy
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]" onnxruntime
 ```
 
-Models and runtime files live in `state/voice/` (gitignored) and are copied,
-never re-downloaded, if you already have them on the server:
+*(What's already included without extra steps:)*
+- **Smart Voice Filter (Silero VAD):** bundled inside `faster-whisper` and on by default.
+- **Instant Wake (`hey pudgy` / `okay pudgy`):** tracked in Git under [models/wake/pudgy.onnx](../models/wake/pudgy.onnx) + [models/wake/features/](../models/wake/features).
+- **Chimes:** `up`, `down`, and `ack` auto-render locally into `state/voice/chime-*.wav` via `ffmpeg`.
+- **Piper voice (optional on Mac):** if `state/voice/piper/en_US-ryan-medium.onnx` + `piper` aren't installed locally, Pudgy automatically falls back to macOS `/usr/bin/say` (interruptible when `--barge-in` or `q` is used). `faster-whisper` downloads `tiny.en` and `base.en` once on first run (`~/.cache/huggingface`).
+- **`nest_say.py`:** optional OpenClaw workspace helper; missing it simply logs one `translate skipped:` line and proceeds cleanly in English.
 
-```
-state/voice/piper/en_US-ryan-medium.onnx      # piper voice
-state/voice/piper/en_US-ryan-medium.onnx.json
-state/voice/chime-*.wav                       # rendered chimes (48k stereo)
-```
+## 2. Preflight check & microphone selection
 
-`faster-whisper` downloads `tiny.en` and `base.en` on first use (cached in
-`~/.cache/huggingface`). The chimes and TTS wavs are plain 48 kHz stereo
-PCM wavs — the same files play fine through `afplay`, so nothing needs
-re-rendering on the Mac (ffmpeg `lavfi` sine generation works there too).
-
-`nest_say.py` (Tagalog translate + DeepSeek TTS fallback) is optional on a
-dev box: a missing module is logged as `translate skipped: ...` and piper
-still handles English.
-
-## 2. Point it at the Mac microphone
+Run diagnostics first:
 
 ```bash
-python3 pudgy_voice.py --device list       # ffmpeg avfoundation device table
-python3 pudgy_voice.py --device ":1"       # pick an input (":default" is the default)
+make doctor
 ```
 
-`--device` is the avfoundation spec: `:N` for the Nth audio input, or
-`NAME:N` for an exact name. If capture fails, ffmpeg usually says which index
-it rejected — run `--device list` and use the number next to the mic.
-
-The backend is chosen by platform; force it when in doubt:
+Pick or inspect your audio device:
 
 ```bash
-python3 pudgy_voice.py --backend darwin
-python3 pudgy_voice.py --backend linux      # on a Linux laptop, same as server
+python3 pudgy_voice.py --device list        # avfoundation table (macOS) or aplay -l (Linux)
+python3 pudgy_voice.py --device ":1" --mock-agent
+python3 pudgy_voice.py --backend linux --device auto doctor
 ```
 
-## 3. Iterate: dev dashboard and mock agent
+- On macOS, `--device` uses the AVFoundation spec (`:default`, `:0`, `:1`, etc.).
+- On Linux, `--device` sets the ALSA card (`hw:1,0`, `auto`, etc.).
+
+## 3. Iterate locally (`make dev-mock` / `make dev`)
 
 ```bash
-python3 pudgy_voice.py --mock-agent         # no gateway needed
-python3 pudgy_voice.py --headless           # plain loop, old log behaviour
+make dev-mock                 # offline dashboard with canned agent replies
+make dev-mock ARGS="--barge-in"
+make dev                      # interactive dashboard calling real `openclaw`
+python3 pudgy_voice.py --headless --mock-agent
 ```
 
-Bare invocation = dashboard (state machine, mic level vs `SILENCE_RMS`,
-transcripts, timing bars, log tail). Keys: `q` quit, `l` log filter, `d` dump
-state, `r` reset meter, `?` help. `q` stops the loop, kills the capture process
-and restores the terminal.
+Common flags work either before or after a subcommand:
 
-`--mock-agent` logs one loud line (`agent: MOCK MODE active ...`) and then
-answers every turn with a fixed sentence, so the loop cost is piper TTS plus
-playback only. To use a different agent command:
+- Bare `pudgy_voice.py` launches the dashboard: live meter (`|` marks `silence_rms`), phase dwell timer, transcript/reply/error, turn timing bars, and scrolling log tail.
+- Keys: `q` quit (stops loop, kills mic process group, restores terminal), `l` toggle key events filter, `d` dump state JSON to `state/voice/listen.log`, `r` reset meter peak, `?` help overlay.
+- `--mock-agent` replies with a fixed English sentence without touching the OpenClaw gateway.
+- `--barge-in` enables voice interruption (`"stop"`, `"cancel"`, or `"hey pudgy <command>"`) during TTS playback.
+- `--agent-cmd "mycli ask --session {session} --message {message}"` swaps the agent binary cleanly (`shlex`-split).
+
+You can also tune settings without editing code via a repo-root `pudgy.toml` (or `PUDGY_*` env vars):
+
+```toml
+wake_threshold = 0.35   # lower = more sensitive, higher = fewer false alarms
+vad_enabled = true      # Silero human-voice filter
+barge_in = true
+```
+
+## 4. Tests & quality gates
 
 ```bash
-python3 pudgy_voice.py --agent-cmd "mycli ask --session {session} --message {message}"
+make check           # ruff lint + mypy --strict (0 type:ignore) + 251 hermetic pytest tests
+make stats           # inspect listen.log(.1) wake hit rate & latencies
 ```
 
-`{session}` and `{message}` are substituted per call and the template is
-split with `shlex`, so a message with spaces stays one argument.
+All tests are hermetic (no mic, speakers, or network needed). Backend tests pin
+the Linux `sg audio -c ...` ALSA argv byte-for-byte so macOS refactors cannot
+silently break `amon-server`.
 
-## 4. Tests & checks
+## 5. Gotchas
 
-```bash
-make test            # hermetic, no mic, no audio device
-make check           # ruff + mypy --strict + pytest
-```
-
-The backend tests pin the Linux argv byte-for-byte (card path, `sg audio -c`,
-rate), so a refactor that would change the server's device path fails on the
-Mac before it can reach the unit.
-
-## 5. gotchas
-
-- Two loops must never run at once on one mic. Stop a local dev loop before
-  restarting the server's unit (and vice versa).
-- `--headless` never imports `pudgy.ui`/`curses`; a traceback that mentions them
-  is a bug in the dev path, not the server path.
-- The meter's `|` is the `SILENCE_RMS` gate (-38.4 dBFS). A Mac mic that never
-  crosses it is a macOS microphone-permission or input-gain problem, not a loop
-  bug (`System Settings > Privacy & Security > Microphone`).
+- Never run two voice loops simultaneously against the same mic.
+- `--headless` / `run` must never import `pudgy.ui` or `curses` (enforced in tests).
+- If the dev dashboard meter stays flat below `|` (`silence_rms` = −38.4 dBFS), check macOS **System Settings → Privacy & Security → Microphone** permissions for your terminal app.

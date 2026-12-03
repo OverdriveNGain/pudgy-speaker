@@ -3,13 +3,16 @@ PY   := /usr/bin/python3
 DEV_PY := $(if $(wildcard $(REPO)/.venv/bin/python),$(REPO)/.venv/bin/python,$(PY))
 UNIT := pudgy-voice.service
 
-.PHONY: run restart status logs chime stop test lint typecheck check doctor stats dev dev-mock install
+.PHONY: help run restart status logs chime stop test lint typecheck check doctor stats dev dev-mock install
 
-run:            ## restart the loop (through systemd)
+help:           ## list Make targets
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+run:            ## start/restart the headless loop (through systemd)
 	systemctl --user restart $(UNIT)
 	systemctl --user --no-pager --lines=0 status $(UNIT) | head -5
 
-restart: run
+restart: run    ## alias for run
 
 status:         ## unit state + loop process count
 	systemctl --user --no-pager status $(UNIT) || true
@@ -19,16 +22,16 @@ status:         ## unit state + loop process count
 logs:           ## follow the loop log
 	tail -f $(REPO)/state/voice/listen.log
 
-dev:            ## interactive dev dashboard (local; stop the unit first)
+dev:            ## interactive dev dashboard (local; optional ARGS="--barge-in")
 	cd $(REPO) && $(DEV_PY) pudgy_voice.py $(ARGS)
 
 dev-mock:       ## interactive dev dashboard with canned agent replies (offline Mac dev)
 	cd $(REPO) && $(DEV_PY) pudgy_voice.py --mock-agent $(ARGS)
 
-chime:          ## regenerate + play both chimes (ascending, then descending)
+chime:          ## regenerate + play all cached chimes (down, up, ack)
 	$(DEV_PY) $(REPO)/pudgy_voice.py chime
 
-stop:
+stop:           ## stop the systemd service
 	systemctl --user stop $(UNIT)
 
 test:           ## hermetic unit tests (no mic, no audio)

@@ -29,9 +29,10 @@ HELP_LINES: tuple[str, ...] = (
     "  r  reset the level meter and the peak hold",
     "  ?  toggle this help",
     "",
-    "  bare run = this dashboard; --headless = the server's plain loop",
-    "  --mock-agent answers without the OpenClaw gateway",
-    "  --backend linux|darwin, --device :default (macOS) / list",
+    "  bare run = this dashboard; --headless / run = plain server loop",
+    "  --mock-agent (offline), --barge-in, --no-confirm-destructive",
+    "  --backend linux|darwin, --device :default|list (macOS) / hw:1,0|auto (Linux)",
+    "  overrides: CLI flags > PUDGY_* env vars > pudgy.toml > defaults",
 )
 KEY_LOG_PREFIXES: tuple[str, ...] = (
     "WAKE",
