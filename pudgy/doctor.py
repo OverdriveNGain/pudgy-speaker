@@ -13,7 +13,7 @@ from typing import Literal
 from pudgy.audio import discover_bundled_silero_vad, is_pcm_wav
 from pudgy.backends import AudioBackend, BackendError
 from pudgy.config import Settings
-from pudgy.wake import resolve_wake_onnx_models
+from pudgy.wake import resolve_wake_feature_models, resolve_wake_onnx_models
 
 CheckStatus = Literal["ok", "warn", "fail"]
 
@@ -143,32 +143,50 @@ def run_doctor(
                 )
             )
 
-    wake_models = resolve_wake_onnx_models(settings.wake_onnx_path, settings.wake_dir)
+    wake_models = resolve_wake_onnx_models(
+        settings.wake_onnx_path,
+        settings.wake_dir,
+        settings.models_wake_dir,
+    )
+    features = resolve_wake_feature_models(settings.wake_features_dir)
+    ort_ok_wake = module_exists("onnxruntime")
     if settings.wake_onnx_path is not None and not wake_models:
         results.append(
             CheckResult("wake:onnx", "fail", f"model not found: {settings.wake_onnx_path}")
         )
     elif wake_models:
-        oww_ok = module_exists("openwakeword")
         names = ", ".join(p.name for p in wake_models)
-        if oww_ok:
+        if features is not None and ort_ok_wake:
             results.append(CheckResult("wake:onnx", "ok", names))
+        else:
+            missing_wake = [
+                label
+                for label, ok in (
+                    ("feature extractors missing", features is not None),
+                    ("onnxruntime missing", ort_ok_wake),
+                )
+                if not ok
+            ]
+            results.append(
+                CheckResult("wake:onnx", "fail", f"{names} ({', '.join(missing_wake)})")
+            )
+    else:
+        if features is not None and ort_ok_wake:
+            results.append(
+                CheckResult(
+                    "wake:onnx",
+                    "ok",
+                    "ready (drop *.onnx into models/wake/ for instant wake; using Whisper wake)",
+                )
+            )
         else:
             results.append(
                 CheckResult(
                     "wake:onnx",
                     "warn",
-                    f"found {names}; install openwakeword to enable instant wake",
+                    "feature extractors unavailable (using Whisper wake)",
                 )
             )
-    else:
-        results.append(
-            CheckResult(
-                "wake:onnx",
-                "ok",
-                "none in state/voice/wake (using Whisper wake)",
-            )
-        )
 
     if settings.translate_cmd is not None:
         try:

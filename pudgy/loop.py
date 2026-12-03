@@ -511,11 +511,13 @@ class VoiceLoop:
         paths = resolve_wake_onnx_models(
             self.settings.wake_onnx_path,
             self.settings.wake_dir,
+            self.settings.models_wake_dir,
         )
         if not paths:
             return None
         spotter = OnnxWakeSpotter(
             paths,
+            features_dir=self.settings.wake_features_dir,
             threshold=self.settings.wake_threshold,
             logger=self.logger,
         )

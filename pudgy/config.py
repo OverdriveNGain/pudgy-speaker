@@ -249,6 +249,14 @@ class Settings:
     def wake_dir(self) -> Path:
         return self.state_dir / "wake"
 
+    @property
+    def models_wake_dir(self) -> Path:
+        return self.repo_dir / "models" / "wake"
+
+    @property
+    def wake_features_dir(self) -> Path:
+        return self.models_wake_dir / "features"
+
     @classmethod
     def from_env(
         cls,

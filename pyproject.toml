@@ -10,9 +10,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-wake = [
-    "openwakeword>=0.6",
-]
 dev = [
     "mypy>=1.11",
     "pytest>=8.0",
@@ -35,8 +32,6 @@ module = [
     "nest_say",
     "onnxruntime",
     "onnxruntime.*",
-    "openwakeword",
-    "openwakeword.*",
 ]
 ignore_missing_imports = true
 

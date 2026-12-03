@@ -72,6 +72,8 @@ class TestSettingsOverrides:
         assert defaults.vad_threshold == 0.5
         assert defaults.wake_threshold == 0.5
         assert defaults.wake_dir == tmp_path / "state" / "voice" / "wake"
+        assert defaults.models_wake_dir == tmp_path / "models" / "wake"
+        assert defaults.wake_features_dir == tmp_path / "models" / "wake" / "features"
 
         (tmp_path / "pudgy.toml").write_text(
             "vad_enabled = false\nvad_threshold = 0.65\nwake_threshold = 0.72\n",

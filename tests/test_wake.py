@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import numpy.typing as npt
@@ -12,6 +13,7 @@ from pudgy.wake import (
     OnnxWakeSpotter,
     is_wake,
     looks_like_wake_name,
+    resolve_wake_feature_models,
     resolve_wake_onnx_models,
     strip_wake,
 )
@@ -76,79 +78,169 @@ def test_strip_wake(raw: str, expected: str) -> None:
 
 
 def test_resolve_wake_onnx_models(tmp_path: Path) -> None:
-    wake_dir = tmp_path / "wake"
-    assert resolve_wake_onnx_models(None, wake_dir) == ()
+    state_wake = tmp_path / "state_wake"
+    models_wake = tmp_path / "models_wake"
+    assert resolve_wake_onnx_models(None, state_wake, models_wake) == ()
 
-    wake_dir.mkdir()
-    hey = wake_dir / "hey_pudgy.onnx"
-    okay = wake_dir / "okay_pudgy.onnx"
-    (wake_dir / "notes.txt").write_text("ignore", encoding="utf-8")
-    hey.write_bytes(b"a")
-    okay.write_bytes(b"b")
-    assert resolve_wake_onnx_models(None, wake_dir) == (hey, okay)
-    assert resolve_wake_onnx_models(hey, wake_dir) == (hey,)
-    assert resolve_wake_onnx_models(wake_dir / "missing.onnx", wake_dir) == ()
+    state_wake.mkdir()
+    (models_wake / "features").mkdir(parents=True)
+    # Shared feature files inside features/ must never be treated as wake classifiers.
+    (models_wake / "features" / "melspectrogram.onnx").write_bytes(b"feat")
+    (models_wake / "features" / "embedding_model.onnx").write_bytes(b"feat")
+
+    hey_state = state_wake / "hey_pudgy.onnx"
+    hey_repo = models_wake / "hey_pudgy.onnx"
+    okay_repo = models_wake / "okay_pudgy.onnx"
+    (models_wake / "README.md").write_text("docs", encoding="utf-8")
+    hey_state.write_bytes(b"state")
+    hey_repo.write_bytes(b"repo")
+    okay_repo.write_bytes(b"okay")
+
+    # state_wake wins on name collision, and okay_pudgy from models_wake is still included.
+    assert resolve_wake_onnx_models(None, state_wake, models_wake) == (hey_state, okay_repo)
+    assert resolve_wake_onnx_models(hey_repo, state_wake, models_wake) == (hey_repo,)
+    assert resolve_wake_onnx_models(state_wake / "missing.onnx", state_wake, models_wake) == ()
+    assert resolve_wake_feature_models(models_wake / "features") == (
+        models_wake / "features" / "melspectrogram.onnx",
+        models_wake / "features" / "embedding_model.onnx",
+    )
 
 
-def test_onnx_wake_spotter_buffers_80ms_frames_and_resets(
+def test_onnx_wake_spotter_streaming_math_warmup_and_reset(
     tmp_path: Path,
     logger: VoiceLogger,
 ) -> None:
+    feats_dir = tmp_path / "features"
+    feats_dir.mkdir()
+    mel_path = feats_dir / "melspectrogram.onnx"
+    emb_path = feats_dir / "embedding_model.onnx"
+    mel_path.write_bytes(b"m")
+    emb_path.write_bytes(b"e")
     m1 = tmp_path / "hey_pudgy.onnx"
     m2 = tmp_path / "okay_pudgy.onnx"
     m1.write_bytes(b"1")
     m2.write_bytes(b"2")
 
-    class _FakeOwwModel:
-        def __init__(self) -> None:
-            self.frames: list[int] = []
-            self.resets = 0
+    mel_inputs: list[npt.NDArray[np.float32]] = []
+    emb_inputs: list[tuple[int, ...]] = []
+    cls_calls: dict[str, int] = {"hey_pudgy": 0, "okay_pudgy": 0}
 
-        def predict(self, samples: npt.NDArray[np.int16]) -> dict[str, float]:
-            self.frames.append(int(samples.shape[0]))
-            if len(self.frames) == 2:
-                return {"hey_pudgy": 0.4, "okay_pudgy": 0.88}
-            return {"hey_pudgy": 0.1, "okay_pudgy": 0.2}
+    class _FakeMelSession:
+        def get_inputs(self) -> list[SimpleNamespace]:
+            return [SimpleNamespace(name="input", shape=["batch", "samples"])]
 
-        def reset(self) -> None:
-            self.resets += 1
+        def run(self, _out: object, feeds: dict[str, npt.NDArray[np.float32]]) -> list[object]:
+            x = feeds["input"]
+            mel_inputs.append(x)
+            frames = max(1, (x.shape[1] - 480) // 160 + 1)
+            return [np.zeros((1, 1, frames, 32), dtype=np.float32)]
 
-    fake_model = _FakeOwwModel()
+    class _FakeEmbSession:
+        def get_inputs(self) -> list[SimpleNamespace]:
+            return [SimpleNamespace(name="input_1", shape=["batch", 76, 32, 1])]
+
+        def run(self, _out: object, feeds: dict[str, npt.NDArray[np.float32]]) -> list[object]:
+            x = feeds["input_1"]
+            emb_inputs.append(tuple(int(d) for d in x.shape))
+            # Check melspec / 10 + 2 transform produced ~2.0 values for zero mel output.
+            assert float(np.min(x)) >= 0.99
+            return [np.zeros((x.shape[0], 1, 1, 96), dtype=np.float32)]
+
+    class _FakeClsSession:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        def get_inputs(self) -> list[SimpleNamespace]:
+            return [SimpleNamespace(name="cls_in", shape=["batch", 16, 96])]
+
+        def run(self, _out: object, feeds: dict[str, npt.NDArray[np.float32]]) -> list[object]:
+            x = feeds["cls_in"]
+            assert x.shape == (1, 16, 96)
+            cls_calls[self._name] += 1
+            score = 0.88 if (self._name == "okay_pudgy" and cls_calls[self._name] >= 2) else 0.1
+            return [np.array([[score]], dtype=np.float32)]
+
+    def _factory(path: Path) -> object:
+        if path == mel_path:
+            return _FakeMelSession()
+        if path == emb_path:
+            return _FakeEmbSession()
+        return _FakeClsSession(path.stem)
+
     spotter = OnnxWakeSpotter(
         [m1, m2],
+        features_dir=feats_dir,
         threshold=0.5,
         logger=logger,
-        model_factory=lambda paths: fake_model,
+        session_factory=_factory,
     )
     assert spotter.ready is True
     assert spotter.model_names == ("hey_pudgy", "okay_pudgy")
+    # Seed feature init fed raw unscaled int16 (not divided by 32768.0).
+    assert float(np.max(np.abs(mel_inputs[0]))) > 10.0
 
-    # 1500 bytes < 2560 frame -> buffered, no prediction yet.
-    assert spotter.detect(b"\x00" * 1500) is None
-    assert fake_model.frames == []
+    # First 5 frames are suppressed even cleanly during startup warmup.
+    for _ in range(5):
+        assert spotter.detect(b"\x10\x00" * 1280) is None
+    assert cls_calls == {"hey_pudgy": 0, "okay_pudgy": 0}
 
-    # Next 4000 bytes -> 5500 total = 2 full 2560-byte frames + 380 left over; frame 2 hits.
-    hit = spotter.detect(b"\x01" * 4000)
-    assert hit == ("okay_pudgy", 0.88)
-    assert fake_model.frames == [1280, 1280]
+    # Frame 6 runs classifiers (call #1 -> 0.1); frame 7 hits okay_pudgy=0.88.
+    assert spotter.detect(b"\x10\x00" * 1280) is None
+    hit = spotter.detect(b"\x10\x00" * 1280)
+    assert hit is not None
+    assert hit[0] == "okay_pudgy"
+    assert hit[1] == pytest.approx(0.88)
 
     spotter.reset()
-    assert fake_model.resets == 1
-    # After reset, 2200 bytes does not combine with previous 380 leftover.
-    assert spotter.detect(b"\x00" * 2200) is None
-    assert fake_model.frames == [1280, 1280]
+    # Partial chunk (< 2560 bytes) is buffered without running classifiers.
+    assert spotter.detect(b"\x00" * 1000) is None
 
 
-def test_onnx_wake_spotter_handles_missing_openwakeword(
+def test_real_feature_extractors_stream_without_error(
+    tmp_path: Path,
+    logger: VoiceLogger,
+) -> None:
+    features_dir = Path(__file__).resolve().parent.parent / "models" / "wake" / "features"
+    assert resolve_wake_feature_models(features_dir) is not None
+
+    fake_cls = tmp_path / "hey_pudgy.onnx"
+    fake_cls.write_bytes(b"cls")
+    seen_feats: list[npt.NDArray[np.float32]] = []
+
+    class _SpyClassifier:
+        def get_inputs(self) -> list[SimpleNamespace]:
+            return [SimpleNamespace(name="input", shape=[1, 16, 96])]
+
+        def run(self, _out: object, feeds: dict[str, npt.NDArray[np.float32]]) -> list[object]:
+            seen_feats.append(feeds["input"])
+            return [np.array([[0.05]], dtype=np.float32)]
+
+    default_factory = OnnxWakeSpotter._compute_mel  # ensure class untouched
+    assert default_factory is not None
+
+    from pudgy.wake import _default_onnx_session
+
+    spotter = OnnxWakeSpotter(
+        [fake_cls],
+        features_dir=features_dir,
+        threshold=0.5,
+        logger=logger,
+        session_factory=lambda p: _SpyClassifier() if p == fake_cls else _default_onnx_session(p),
+    )
+    assert spotter.ready is True
+    # Feed 8 * 80 ms chunks (past 5-frame warmup -> 3 classifier checks).
+    for _ in range(8):
+        assert spotter.detect(b"\x00" * 2560) is None
+    assert len(seen_feats) == 3
+    assert all(f.shape == (1, 16, 96) and np.isfinite(f).all() for f in seen_feats)
+
+
+def test_onnx_wake_spotter_handles_missing_features_dir(
     tmp_path: Path,
     logger: VoiceLogger,
 ) -> None:
     m1 = tmp_path / "hey_pudgy.onnx"
     m1.write_bytes(b"1")
-
-    def _missing_pkg(_paths: list[str]) -> object:
-        raise ImportError("No module named 'openwakeword'")
-
-    spotter = OnnxWakeSpotter([m1], logger=logger, model_factory=_missing_pkg)
+    spotter = OnnxWakeSpotter([m1], features_dir=tmp_path / "missing_feats", logger=logger)
     assert spotter.ready is False
-    assert any("openwakeword" in m for _, m in logger.recent_entries())
+    assert any("feature extractors missing" in m for _, m in logger.recent_entries())

@@ -93,30 +93,36 @@ class TestDoctor:
     def test_doctor_checks_bundled_vad_and_wake_onnx_drop_in(
         self, tmp_settings: Settings
     ) -> None:
-        wake_file = tmp_settings.wake_dir / "hey_pudgy.onnx"
+        wake_file = tmp_settings.models_wake_dir / "hey_pudgy.onnx"
         wake_file.parent.mkdir(parents=True, exist_ok=True)
         wake_file.write_bytes(b"onnx")
 
         settings_on = replace(tmp_settings, mock_agent=True, vad_enabled=True)
-        res_warn = run_doctor(
-            settings_on,
-            FakeAudioBackend(),
-            which=lambda name: f"/usr/bin/{name}",
-            module_exists=lambda m: m != "openwakeword",
-        )
-        rep_warn, _ = format_doctor_report(res_warn)
-        assert "[OK]   vad:silero" in rep_warn
-        assert "(bundled)" in rep_warn
-        assert "[WARN] wake:onnx" in rep_warn
-        assert "install openwakeword" in rep_warn
-
-        res_ok = run_doctor(
+        res_missing_feats = run_doctor(
             settings_on,
             FakeAudioBackend(),
             which=lambda name: f"/usr/bin/{name}",
             module_exists=lambda _: True,
         )
-        rep_ok, _ = format_doctor_report(res_ok)
+        rep_missing, rc_missing = format_doctor_report(res_missing_feats)
+        assert rc_missing == 1
+        assert "[OK]   vad:silero" in rep_missing
+        assert "(bundled)" in rep_missing
+        assert "[FAIL] wake:onnx" in rep_missing
+        assert "feature extractors missing" in rep_missing
+
+        settings_on.wake_features_dir.mkdir(parents=True, exist_ok=True)
+        (settings_on.wake_features_dir / "melspectrogram.onnx").write_bytes(b"m")
+        (settings_on.wake_features_dir / "embedding_model.onnx").write_bytes(b"e")
+
+        res_ok = run_doctor(
+            settings_on,
+            DarwinBackend(),
+            which=lambda name: f"/usr/bin/{name}",
+            module_exists=lambda _: True,
+        )
+        rep_ok, rc_ok = format_doctor_report(res_ok)
+        assert rc_ok == 0
         assert "[OK]   wake:onnx" in rep_ok
         assert "hey_pudgy.onnx" in rep_ok
 
