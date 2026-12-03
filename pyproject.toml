@@ -26,7 +26,7 @@ warn_unused_ignores = true
 show_error_codes = true
 
 [[tool.mypy.overrides]]
-module = ["faster_whisper", "faster_whisper.*", "nest_say"]
+module = ["faster_whisper", "faster_whisper.*", "nest_say", "onnxruntime", "onnxruntime.*"]
 ignore_missing_imports = true
 
 [tool.ruff]

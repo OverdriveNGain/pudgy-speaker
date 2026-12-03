@@ -1,11 +1,15 @@
 """Audio backends for the Pudgy voice loop (Linux ALSA / macOS AVFoundation)."""
 from __future__ import annotations
 
+import contextlib
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Protocol
 
 from pudgy.audio import is_pcm_wav
@@ -14,6 +18,7 @@ RATE: int = 16000  # mic sample rate, both platforms
 DEFAULT_CARD: str = "hw:1,0"  # EMEET OfficeCore M1A on amon-server
 DEFAULT_DARWIN_DEVICE: str = ":default"  # macOS system default audio input
 MAC_FFMPEG_HINT: str = "ffmpeg is required on macOS: brew install ffmpeg (then re-run)"
+_ALSA_CARD_RE = re.compile(r"^card\s+(\d+):", re.I)
 
 
 class BackendError(RuntimeError):
@@ -40,6 +45,19 @@ class CaptureProcess(Protocol):
     def terminate(self) -> None: ...
 
 
+class PlaybackProcess(Protocol):
+    """Subprocess-compatible playback handle supporting barge-in termination."""
+
+    @property
+    def returncode(self) -> int | None: ...
+
+    def poll(self) -> int | None: ...
+
+    def wait(self, timeout: float | None = None) -> int: ...
+
+    def terminate(self) -> None: ...
+
+
 class AudioBackend(ABC):
     """The seam: everything the loop needs from an audio device."""
 
@@ -56,6 +74,43 @@ class AudioBackend(ABC):
     @abstractmethod
     def play(self, path: str, volume: float = 1.0, raw: bool = True) -> int:
         """Play a wav/mp3 file and return the player exit code."""
+
+    def play_proc(
+        self,
+        path: str,
+        volume: float = 1.0,
+        raw: bool = True,
+    ) -> PlaybackProcess | None:
+        """Start non-blocking playback when supported (None falls back to blocking `play`)."""
+        return None
+
+    def play_interruptible(
+        self,
+        path: str,
+        *,
+        volume: float = 1.0,
+        raw: bool = True,
+        should_stop: Callable[[], bool] | None = None,
+        poll_interval: float = 0.05,
+        timeout: float = 120.0,
+    ) -> tuple[int, bool]:
+        """Play audio, terminating early if `should_stop()` becomes True."""
+        if should_stop is None:
+            return self.play(path, volume, raw), False
+        proc = self.play_proc(path, volume, raw)
+        if proc is None:
+            return self.play(path, volume, raw), False
+        deadline = time.monotonic() + timeout
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return rc, False
+            if should_stop() or time.monotonic() > deadline:
+                proc.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=2.0)
+                return -15, True
+            time.sleep(poll_interval)
 
     def list_devices(self) -> list[str]:
         return []
@@ -75,6 +130,45 @@ def _wav_is_48k_stereo(path: str) -> bool:
     if not path.lower().endswith(".wav"):
         return False
     return is_pcm_wav(path, rate=48000, channels=2, sampwidth=2)
+
+
+def parse_alsa_card(aplay_output: str, match: str = "EMEET") -> str | None:
+    """Extract `hw:<card>,0` from `aplay -l` output matching `match` (case-insensitive)."""
+    needle = match.strip().lower()
+    if not needle:
+        return None
+    for line in aplay_output.splitlines():
+        if needle not in line.lower():
+            continue
+        m = _ALSA_CARD_RE.match(line.strip())
+        if m:
+            return f"hw:{m.group(1)},0"
+    return None
+
+
+def resolve_alsa_card(
+    card: str,
+    *,
+    match: str = "EMEET",
+    lister: Callable[[], list[str]] | None = None,
+) -> str:
+    """Resolve `card='auto'` via `aplay -l` matching `match`, else return `card` as-is."""
+    if card.lower() != "auto":
+        return card
+    if lister is not None:
+        lines = lister()
+    else:
+        try:
+            res = subprocess.run(
+                LinuxBackend.wrap("aplay -l"),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            lines = res.stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            lines = []
+    return parse_alsa_card("\n".join(lines), match=match) or DEFAULT_CARD
 
 
 class LinuxBackend(AudioBackend):
@@ -125,6 +219,18 @@ class LinuxBackend(AudioBackend):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
+        )
+
+    def play_proc(
+        self,
+        path: str,
+        volume: float = 1.0,
+        raw: bool = True,
+    ) -> PlaybackProcess:
+        return subprocess.Popen(
+            self.play_argv(path, volume, raw),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
 
     def play(self, path: str, volume: float = 1.0, raw: bool = True) -> int:
@@ -207,6 +313,18 @@ class DarwinBackend(AudioBackend):
             return ["afplay", path]
         return ["afplay", "-v", f"{volume:g}", path]
 
+    def play_proc(
+        self,
+        path: str,
+        volume: float = 1.0,
+        raw: bool = True,
+    ) -> PlaybackProcess:
+        return subprocess.Popen(
+            self.play_argv(path, volume, raw),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
     def play(self, path: str, volume: float = 1.0, raw: bool = True) -> int:
         return subprocess.run(
             self.play_argv(path, volume, raw),
@@ -251,6 +369,7 @@ def get_backend(
     device: str | None = None,
     *,
     card: str = DEFAULT_CARD,
+    card_match: str = "EMEET",
     rate: int = RATE,
 ) -> AudioBackend:
     """Pick a backend: explicit name, else the running platform."""
@@ -260,5 +379,6 @@ def get_backend(
     if choice == "darwin":
         return DarwinBackend(device or DEFAULT_DARWIN_DEVICE, rate=rate)
     if choice == "linux":
-        return LinuxBackend(card=card, rate=rate)
+        resolved_card = resolve_alsa_card(card, match=card_match)
+        return LinuxBackend(card=resolved_card, rate=rate)
     raise BackendError(f"unknown backend {name!r} (linux|darwin)")

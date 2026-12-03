@@ -7,28 +7,62 @@ import time
 import traceback
 import wave
 from collections.abc import Callable
+from typing import Protocol
 
-from pudgy.agent import AgentClient
 from pudgy.audio import (
     AudioSource,
     MicBuffer,
     SegmentDetector,
+    SileroVadDetector,
+    SpeechDetectorProto,
     amplitude_to_dbfs,
-    pcm_peak_level,
+    pcm_level,
     save_sample,
     scan_levels,
 )
 from pudgy.backends import AudioBackend, CaptureProcess
 from pudgy.capture import capture_command, open_followup_window
-from pudgy.chime import ChimeManager
-from pudgy.config import Phase, Settings
+from pudgy.config import ChimeDirection, Phase, Settings
 from pudgy.logging import VoiceLogger
-from pudgy.notify import UnwokenNotifier
+from pudgy.safety import is_affirmative, is_barge_in_stop, is_destructive_command
 from pudgy.state import LoopState
 from pudgy.text import fmt_timing, needs_followup, speakable
 from pudgy.transcribe import Transcriber
-from pudgy.tts import Speaker
 from pudgy.wake import is_wake, strip_wake
+
+
+class ChimeServiceProto(Protocol):
+    """Chime rendering and playback interface."""
+
+    def ensure(self, direction: ChimeDirection = "up") -> object: ...
+
+    def play(self, direction: ChimeDirection = "up") -> int: ...
+
+    def regenerate_and_play_all(self) -> int: ...
+
+
+class SpeakerProto(Protocol):
+    """TTS playback interface supporting optional interruption."""
+
+    def speak(
+        self,
+        text: str,
+        timing: dict[str, float] | None = None,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> None: ...
+
+
+class AgentProto(Protocol):
+    """Agent query interface."""
+
+    def ask_with_ack(self, text: str, timing: dict[str, float] | None = None) -> str: ...
+
+
+class NotifierProto(Protocol):
+    """Heard-but-not-woken notifier interface."""
+
+    def notify(self, text: str, speech_seconds: float) -> bool: ...
 
 
 class VoiceLoop:
@@ -41,11 +75,11 @@ class VoiceLoop:
         backend: AudioBackend,
         state: LoopState,
         logger: VoiceLogger,
-        chimes: ChimeManager,
+        chimes: ChimeServiceProto,
         transcriber: Transcriber,
-        speaker: Speaker,
-        agent: AgentClient,
-        notifier: UnwokenNotifier,
+        speaker: SpeakerProto,
+        agent: AgentProto,
+        notifier: NotifierProto,
         clock: Callable[[], float] = time.time,
         perf_clock: Callable[[], float] = time.perf_counter,
     ) -> None:
@@ -78,6 +112,76 @@ class VoiceLoop:
             with contextlib.suppress(Exception):
                 proc.terminate()
 
+    def _make_barge_in_predicate(
+        self,
+        mic: AudioSource,
+        stop_event: threading.Event | None,
+    ) -> Callable[[], bool]:
+        """Build a playback-interruption predicate checking stop_event and optional barge-in."""
+        if not self.settings.barge_in:
+            return lambda: bool(stop_event is not None and stop_event.is_set())
+
+        cursor = mic.mark()
+        voiced_audio = bytearray()
+        threshold = max(self.settings.silence_rms * 3.0, 0.04)
+        min_bytes = int(self.settings.bytes_per_second * 0.35)
+        last_check = 0.0
+
+        def should_stop() -> bool:
+            nonlocal cursor, last_check
+            if stop_event is not None and stop_event.is_set():
+                return True
+            pairs = mic.next_chunks(cursor)
+            for off, data in pairs:
+                cursor = off + len(data)
+                if pcm_level(data, mode=self.settings.level_mode) > threshold:
+                    voiced_audio.extend(data)
+                else:
+                    voiced_audio.clear()
+            if len(voiced_audio) < min_bytes:
+                return False
+            now = self._clock()
+            if now - last_check < 0.25:
+                return False
+            last_check = now
+            heard = self.transcriber.transcribe(bytes(voiced_audio), fast=True)
+            voiced_audio.clear()
+            if is_barge_in_stop(heard):
+                self.logger.log(f"barge-in: {heard!r}")
+                return True
+            return False
+
+        return should_stop
+
+    def _confirm_destructive_turn(
+        self,
+        mic: AudioSource,
+        turn: str,
+        stop_event: threading.Event | None,
+    ) -> bool:
+        """Require explicit spoken confirmation before sending destructive commands."""
+        if not self.settings.confirm_destructive or not is_destructive_command(turn):
+            return True
+        self.logger.log(f"safety: confirmation required for {turn!r}")
+        self.speaker.speak(f"I heard: {turn}. Say yes to confirm.")
+        cap = open_followup_window(
+            mic,
+            settings=self.settings,
+            chime=self.chimes,
+            transcriber=self.transcriber,
+            state=self.state,
+            logger=self.logger,
+            stop_event=stop_event,
+            clock=self._clock,
+            perf_clock=self._perf_clock,
+        )
+        if is_affirmative(cap.text):
+            self.logger.log("safety: confirmed")
+            return True
+        self.logger.log(f"safety: cancelled ({cap.text!r})")
+        self.speaker.speak("Cancelled.")
+        return False
+
     def _run_conversation(
         self,
         mic: AudioSource,
@@ -93,6 +197,8 @@ class VoiceLoop:
         while turn:
             if stop_event is not None and stop_event.is_set():
                 break
+            if not self._confirm_destructive_turn(mic, turn, stop_event):
+                break
             round_no += 1
             tag = "" if round_no == 1 else f" [{round_no}]"
             reply = self.agent.ask_with_ack(turn, timing)
@@ -100,7 +206,8 @@ class VoiceLoop:
             self.state.set_reply(reply, timing)
             spoken = speakable(reply) if reply else ""
             if spoken:
-                self.speaker.speak(spoken, timing)
+                stop_pred = self._make_barge_in_predicate(mic, stop_event)
+                self.speaker.speak(spoken, timing, should_stop=stop_pred)
             self.logger.log(fmt_timing(timing, tag))
             self.state.set_timings(timing)
             listen = needs_followup(reply)
@@ -224,6 +331,15 @@ class VoiceLoop:
         )
         self.state.set_phase(Phase.IDLE)
 
+    def _build_speech_detector(self) -> SpeechDetectorProto | None:
+        if self.settings.vad_model_path is None:
+            return None
+        return SileroVadDetector(
+            self.settings.vad_model_path,
+            rate=self.settings.rate,
+            fallback_rms=self.settings.silence_rms,
+        )
+
     def run(
         self,
         *,
@@ -250,6 +366,7 @@ class VoiceLoop:
             rate=self.settings.rate,
             chunk_bytes=self.settings.chunk_bytes,
             keep_seconds=self.settings.buffer_seconds,
+            level_mode=self.settings.level_mode,
             on_level=self.state.observe_level,
             logger=self.logger,
         ).start()
@@ -261,6 +378,8 @@ class VoiceLoop:
             preroll_seconds=self.settings.preroll_seconds,
             seg_end_silence=self.settings.seg_end_silence,
             seg_max_seconds=self.settings.seg_max_seconds,
+            min_voice_chunks=self.settings.min_voice_chunks,
+            speech_detector=self._build_speech_detector(),
         )
         last_wake: float | None = None
         idle_peak = 0.0
@@ -286,7 +405,7 @@ class VoiceLoop:
 
                 for off, data in pairs:
                     cursor = off + len(data)
-                    lvl = pcm_peak_level(data)
+                    lvl = pcm_level(data, mode=self.settings.level_mode)
                     idle_peak = max(idle_peak, lvl)
                     seg = detector.feed(off, data, lvl, self._clock())
                     if seg is None:
@@ -298,6 +417,7 @@ class VoiceLoop:
                         chunk_bytes=self.settings.chunk_bytes,
                         rate=self.settings.rate,
                         silence_rms=self.settings.silence_rms,
+                        mode=self.settings.level_mode,
                     )
                     t_dec = self._perf_clock()
                     text = self.transcriber.transcribe(segment, fast=True)
@@ -378,6 +498,9 @@ class VoiceLoop:
             w.setframerate(self.settings.rate)
             w.writeframes(frames)
         text = self.transcriber.transcribe(frames)
-        db = amplitude_to_dbfs(pcm_peak_level(frames), floor_db=-90.0)
+        db = amplitude_to_dbfs(
+            pcm_level(frames, mode=self.settings.level_mode),
+            floor_db=-90.0,
+        )
         self.logger.log(f"record: peak {db:.1f} dBFS | text={text!r}")
         return 0

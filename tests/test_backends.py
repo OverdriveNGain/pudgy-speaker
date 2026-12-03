@@ -10,14 +10,18 @@ from pathlib import Path
 import pytest
 
 from pudgy.backends import (
+    DEFAULT_CARD,
     DEFAULT_DARWIN_DEVICE,
     BackendError,
     DarwinBackend,
     LinuxBackend,
+    PlaybackProcess,
     _wav_is_48k_stereo,
     get_backend,
+    parse_alsa_card,
+    resolve_alsa_card,
 )
-from tests.conftest import FakeProc, FakeStdout
+from tests.conftest import FakeAudioBackend, FakeProc, FakeStdout
 
 
 class TestBackendSelection:
@@ -184,3 +188,67 @@ def test_wav_is_48k_stereo_probe(tmp_path: Path) -> None:
     assert not _wav_is_48k_stereo(str(mono))
     assert not _wav_is_48k_stereo(str(tmp_path / "x.mp3"))
     assert not _wav_is_48k_stereo(str(tmp_path / "missing.wav"))
+
+
+def test_parse_and_resolve_alsa_card() -> None:
+    sample = (
+        "**** List of CAPTURE Hardware Devices ****\n"
+        "card 0: PCH [HDA Intel PCH], device 0: ALC897 Analog [ALC897 Analog]\n"
+        "card 2: M1A [EMEET OfficeCore M1A], device 0: USB Audio [USB Audio]\n"
+    )
+    assert parse_alsa_card(sample, "EMEET") == "hw:2,0"
+    assert parse_alsa_card(sample, "missing") is None
+    assert resolve_alsa_card("hw:4,0") == "hw:4,0"
+    assert resolve_alsa_card("auto", match="EMEET", lister=lambda: sample.splitlines()) == "hw:2,0"
+    assert (
+        resolve_alsa_card("auto", match="NOPE", lister=lambda: sample.splitlines())
+        == DEFAULT_CARD
+    )
+
+
+def test_play_interruptible_terminates_on_stop() -> None:
+    class _StubPlayProc(PlaybackProcess):
+        def __init__(self) -> None:
+            self._rc: int | None = None
+            self.terminated = False
+
+        @property
+        def returncode(self) -> int | None:
+            return self._rc
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self._rc or -15
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self._rc = -15
+
+    proc = _StubPlayProc()
+
+    class _ProcBackend(FakeAudioBackend):
+        def play_proc(
+            self,
+            path: str,
+            volume: float = 1.0,
+            raw: bool = True,
+        ) -> PlaybackProcess | None:
+            return proc
+
+    checks = 0
+
+    def stop_on_second() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks >= 2
+
+    rc, interrupted = _ProcBackend().play_interruptible(
+        "/tmp/x.wav",
+        should_stop=stop_on_second,
+        poll_interval=0.01,
+    )
+    assert interrupted is True
+    assert rc == -15
+    assert proc.terminated is True

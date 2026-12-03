@@ -1,0 +1,136 @@
+"""Preflight environment diagnostics (`pudgy_voice.py doctor`)."""
+from __future__ import annotations
+
+import importlib.util
+import os
+import shlex
+import shutil
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from pudgy.audio import is_pcm_wav
+from pudgy.backends import AudioBackend, BackendError
+from pudgy.config import Settings
+
+CheckStatus = Literal["ok", "warn", "fail"]
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Single preflight check outcome."""
+
+    name: str
+    status: CheckStatus
+    detail: str
+
+
+def _default_module_exists(name: str) -> bool:
+    return importlib.util.find_spec(name) is not None
+
+
+def run_doctor(
+    settings: Settings,
+    backend: AudioBackend,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    module_exists: Callable[[str], bool] = _default_module_exists,
+) -> list[CheckResult]:
+    """Run non-destructive environment and asset checks."""
+    results: list[CheckResult] = []
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    py_status: CheckStatus = "ok" if sys.version_info >= (3, 10) else "fail"
+    results.append(CheckResult("python", py_status, py_ver))
+
+    for mod in ("faster_whisper", "numpy"):
+        ok = module_exists(mod)
+        results.append(
+            CheckResult(
+                f"pkg:{mod}",
+                "ok" if ok else "fail",
+                "importable" if ok else "missing",
+            )
+        )
+
+    try:
+        backend.check()
+        results.append(CheckResult("backend", "ok", backend.describe()))
+    except BackendError as exc:
+        results.append(CheckResult("backend", "fail", str(exc)))
+
+    ffmpeg_path = which("ffmpeg")
+    results.append(
+        CheckResult(
+            "bin:ffmpeg",
+            "ok" if ffmpeg_path else "fail",
+            ffmpeg_path or "missing",
+        )
+    )
+
+    piper_exe = which("piper") or os.path.expanduser("~/.local/bin/piper")
+    piper_bin_ok = os.path.exists(piper_exe)
+    piper_model_ok = settings.piper_model_path.exists()
+    if piper_bin_ok and piper_model_ok:
+        results.append(
+            CheckResult("tts:piper", "ok", f"{piper_exe} ({settings.piper_model_path.name})")
+        )
+    else:
+        missing = [
+            label
+            for label, ok in (("binary", piper_bin_ok), ("model", piper_model_ok))
+            if not ok
+        ]
+        # On macOS `/usr/bin/say` serves as dev fallback, so treat missing piper as a warning.
+        piper_status: CheckStatus = "warn" if backend.name == "darwin" else "fail"
+        results.append(
+            CheckResult("tts:piper", piper_status, f"missing {', '.join(missing)}")
+        )
+
+    if settings.mock_agent:
+        results.append(CheckResult("agent", "ok", "mock mode"))
+    else:
+        agent_bin = shlex.split(settings.agent_cmd_template)[0]
+        agent_path = which(agent_bin)
+        results.append(
+            CheckResult(
+                f"bin:{agent_bin}",
+                "ok" if agent_path else "warn",
+                agent_path or "not on PATH (pass --mock-agent for offline dev)",
+            )
+        )
+
+    chime_paths = (
+        ("up", settings.chime_up_path),
+        ("down", settings.chime_down_path),
+        ("ack", settings.chime_ack_path),
+    )
+    ready_chimes = [name for name, p in chime_paths if is_pcm_wav(p, rate=48000, channels=2)]
+    results.append(
+        CheckResult(
+            "chimes",
+            "ok" if len(ready_chimes) == 3 else "warn",
+            f"{len(ready_chimes)}/3 cached (48k stereo)",
+        )
+    )
+
+    if backend.name == "linux":
+        devices = backend.list_devices()
+        results.append(
+            CheckResult(
+                "alsa:devices",
+                "ok" if devices else "warn",
+                f"{len(devices)} device line(s)" if devices else "none reported",
+            )
+        )
+
+    return results
+
+
+def format_doctor_report(results: Sequence[CheckResult]) -> tuple[str, int]:
+    """Format diagnostic checks into a human-readable table and exit code."""
+    tag = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]"}
+    lines = [f"{tag[r.status]} {r.name:<16} {r.detail}" for r in results]
+    has_fail = any(r.status == "fail" for r in results)
+    return "\n".join(lines), (1 if has_fail else 0)

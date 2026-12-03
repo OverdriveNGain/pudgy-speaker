@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -255,7 +256,13 @@ class TestCliAndHeadlessIsolation:
         seen: list[str] = []
 
         class _StubSpeaker:
-            def speak(self, text: str, timing: dict[str, float] | None = None) -> None:
+            def speak(
+                self,
+                text: str,
+                timing: dict[str, float] | None = None,
+                *,
+                should_stop: Callable[[], bool] | None = None,
+            ) -> None:
                 seen.append(f"say:{text}")
 
         class _StubChimes:
@@ -363,6 +370,42 @@ class TestCliAndHeadlessIsolation:
             == 0
         )
         assert seen == ["say:hi", "chime", "record:2.0", "ui"]
+
+    def test_doctor_and_stats_cli_dispatch(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # stats works without any audio backend check; missing log prints clean message.
+        monkeypatch.setattr("pudgy.cli.Settings.from_env", classmethod(
+            lambda cls, **k: Settings(
+                repo_dir=tmp_path,
+                state_dir=tmp_path / "state",
+                workspace_dir=tmp_path / "ws",
+                log_path=tmp_path / "state" / "listen.log",
+                piper_model_path=tmp_path / "m.onnx",
+                notify_script_path=tmp_path / "n.py",
+            )
+        ))
+        assert cli_main(["stats"]) == 0
+        assert "no log at" in capsys.readouterr().out
+
+        log_path = tmp_path / "state" / "listen.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("2026-12-03 10:00:00 WAKE: 'Hey Pudgy'\n", encoding="utf-8")
+        assert cli_main(["stats", "--days", "7"]) == 0
+        assert "wakes: 1" in capsys.readouterr().out
+
+        # doctor runs even when backend.check() fails and reports exit code 1.
+        class _BadCheckBackend(FakeAudioBackend):
+            def check(self) -> None:
+                from pudgy.backends import BackendError
+
+                raise BackendError("sg missing")
+
+        assert cli_main(["doctor"], backend_factory=lambda *_: _BadCheckBackend()) == 1
+        assert "[FAIL] backend" in capsys.readouterr().out
 
     def test_script_invocation_passes_flags_to_ui(self, tmp_path: Path) -> None:
         sitecustomize = (

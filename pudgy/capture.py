@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from pudgy.audio import AudioSource, amplitude_to_dbfs, pcm_peak_level, scan_levels
+from pudgy.audio import AudioSource, amplitude_to_dbfs, pcm_level, scan_levels
 from pudgy.chime import ChimePlayerProto
 from pudgy.config import Phase, Settings
 from pudgy.logging import VoiceLogger
@@ -89,10 +89,11 @@ def capture_command(
         chunk_bytes=settings.chunk_bytes,
         rate=settings.rate,
         silence_rms=settings.silence_rms,
+        mode=settings.level_mode,
     )
     # Reset trailing silence so a slow wake decode never instantly closes post-chime capture.
     silence = 0.0
-    peak = pcm_peak_level(preseed) if preseed else 0.0
+    peak = pcm_level(preseed, mode=settings.level_mode) if preseed else 0.0
     cursor = start
     started = clock()
     deadline = started + settings.cmd_max
@@ -125,7 +126,7 @@ def capture_command(
         for off, data in pairs:
             cursor = off + len(data)
             audio += data
-            lvl = pcm_peak_level(data)
+            lvl = pcm_level(data, mode=settings.level_mode)
             peak = max(peak, lvl)
             step = len(data) / bps
             if lvl > settings.silence_rms:

@@ -1,4 +1,4 @@
-"""PCM metering, WAV probing, segment framing, MicBuffer, and sample archiving."""
+"""PCM metering, WAV probing, VAD/segment framing, MicBuffer, and sample archiving."""
 from __future__ import annotations
 
 import array
@@ -13,23 +13,47 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from pudgy.config import LevelMode
 from pudgy.logging import VoiceLogger
 
 if TYPE_CHECKING:
     from pudgy.backends import CaptureProcess
 
 
-def pcm_peak_level(data: bytes) -> float:
-    """Peak amplitude of a raw s16le mono PCM chunk, normalized to `0.0..1.0`."""
+def _decode_s16le(data: bytes) -> array.array[int] | None:
     usable = len(data) - (len(data) % 2)
     if usable <= 0:
-        return 0.0
+        return None
     samples = array.array("h")
     samples.frombytes(data[:usable])
     if sys.byteorder == "big":
         samples.byteswap()
+    return samples
+
+
+def pcm_peak_level(data: bytes) -> float:
+    """Peak amplitude of a raw s16le mono PCM chunk, normalized to `0.0..1.0`."""
+    samples = _decode_s16le(data)
+    if samples is None:
+        return 0.0
     peak = max(max(samples), -min(samples))
     return peak / 32768.0
+
+
+def pcm_rms_level(data: bytes) -> float:
+    """True RMS amplitude of a raw s16le mono PCM chunk, normalized to `0.0..1.0`."""
+    samples = _decode_s16le(data)
+    if samples is None:
+        return 0.0
+    mean_sq = sum(s * s for s in samples) / len(samples)
+    return math.sqrt(mean_sq) / 32768.0
+
+
+def pcm_level(data: bytes, *, mode: LevelMode = "peak") -> float:
+    """Compute PCM chunk amplitude using the configured metering mode."""
+    if mode == "rms":
+        return pcm_rms_level(data)
+    return pcm_peak_level(data)
 
 
 def amplitude_to_dbfs(level: float, *, floor_db: float = -90.0) -> float:
@@ -67,6 +91,7 @@ def scan_levels(
     chunk_bytes: int = 4000,
     rate: int = 16000,
     silence_rms: float = 0.012,
+    mode: LevelMode = "peak",
 ) -> tuple[float, float]:
     """Return `(speech_seconds, trailing_silence_seconds)` for a PCM blob."""
     speech = 0.0
@@ -75,12 +100,72 @@ def scan_levels(
     for i in range(0, len(audio), chunk_bytes):
         chunk = audio[i : i + chunk_bytes]
         step = len(chunk) / bps
-        if pcm_peak_level(chunk) > silence_rms:
+        if pcm_level(chunk, mode=mode) > silence_rms:
             speech += step
             silence = 0.0
         else:
             silence += step
     return speech, silence
+
+
+class SpeechDetectorProto(Protocol):
+    """Frame-level speech classifier (energy gate or neural VAD)."""
+
+    def is_speech(self, data: bytes, level: float) -> bool: ...
+
+
+class EnergySpeechDetector:
+    """Simple amplitude threshold detector (`level > silence_rms`)."""
+
+    def __init__(self, silence_rms: float) -> None:
+        self._silence_rms = silence_rms
+
+    def is_speech(self, data: bytes, level: float) -> bool:
+        return level > self._silence_rms
+
+
+class SileroVadDetector:
+    """Optional Silero VAD ONNX detector (falls back to energy gate if unavailable)."""
+
+    def __init__(
+        self,
+        model_path: Path,
+        *,
+        threshold: float = 0.5,
+        rate: int = 16000,
+        fallback_rms: float = 0.012,
+    ) -> None:
+        self._model_path = model_path
+        self._threshold = threshold
+        self._rate = rate
+        self._fallback = EnergySpeechDetector(fallback_rms)
+        self._session: object | None = None
+        self._unavailable = not model_path.is_file()
+
+    def is_speech(self, data: bytes, level: float) -> bool:
+        if self._unavailable:
+            return self._fallback.is_speech(data, level)
+        try:
+            import numpy as np
+
+            if self._session is None:
+                import onnxruntime as ort
+
+                self._session = ort.InferenceSession(str(self._model_path))
+            samples = _decode_s16le(data)
+            if samples is None:
+                return False
+            audio = np.asarray(samples, dtype=np.float32) / 32768.0
+            run_fn = getattr(self._session, "run", None)
+            if run_fn is None:
+                return self._fallback.is_speech(data, level)
+            sr_arr = np.array(self._rate, dtype=np.int64)
+            out = run_fn(None, {"input": audio[None, :], "sr": sr_arr})
+            prob = float(out[0].ravel()[0])
+            return prob >= self._threshold
+        except Exception:
+            self._unavailable = True
+            return self._fallback.is_speech(data, level)
 
 
 @dataclass(frozen=True)
@@ -103,14 +188,19 @@ class SegmentDetector:
         preroll_seconds: float,
         seg_end_silence: float,
         seg_max_seconds: float,
+        min_voice_chunks: int = 1,
+        speech_detector: SpeechDetectorProto | None = None,
     ) -> None:
         self._bps = rate * 2
-        self._silence_rms = silence_rms
         self._preroll_max = max(0, int(self._bps * preroll_seconds))
         self._seg_end_silence = seg_end_silence
         self._seg_max_bytes = int(self._bps * seg_max_seconds)
+        self._min_voice_chunks = max(1, min_voice_chunks)
+        self._detector: SpeechDetectorProto = speech_detector or EnergySpeechDetector(silence_rms)
         self._preroll: list[tuple[int, bytes]] = []
         self._preroll_bytes = 0
+        self._voice_streak = 0
+        self._streak_start: int | None = None
         self._seg_start: int | None = None
         self._silence = 0.0
         self._last_voice_at = 0.0
@@ -119,6 +209,8 @@ class SegmentDetector:
         """Discard any in-progress segment and preroll history."""
         self._preroll.clear()
         self._preroll_bytes = 0
+        self._voice_streak = 0
+        self._streak_start = None
         self._seg_start = None
         self._silence = 0.0
         self._last_voice_at = 0.0
@@ -126,6 +218,8 @@ class SegmentDetector:
     def feed(self, off: int, data: bytes, level: float, now: float) -> CompletedSegment | None:
         """Consume one PCM chunk; return a CompletedSegment when trailing silence cuts it."""
         end = off + len(data)
+        voiced = self._detector.is_speech(data, level)
+
         if self._seg_start is None:
             if self._preroll_max > 0:
                 self._preroll.append((off, data))
@@ -133,16 +227,28 @@ class SegmentDetector:
                 while self._preroll and self._preroll_bytes > self._preroll_max:
                     _, dropped = self._preroll.pop(0)
                     self._preroll_bytes -= len(dropped)
-            if level > self._silence_rms:
-                self._seg_start = self._preroll[0][0] if self._preroll else off
-                self._preroll.clear()
-                self._preroll_bytes = 0
-                self._silence = 0.0
-                self._last_voice_at = now
+            if voiced:
+                if self._voice_streak == 0:
+                    self._streak_start = off
+                self._voice_streak += 1
+                if self._voice_streak >= self._min_voice_chunks:
+                    onset = self._streak_start if self._streak_start is not None else off
+                    self._seg_start = (
+                        min(self._preroll[0][0], onset) if self._preroll else onset
+                    )
+                    self._preroll.clear()
+                    self._preroll_bytes = 0
+                    self._voice_streak = 0
+                    self._streak_start = None
+                    self._silence = 0.0
+                    self._last_voice_at = now
+            else:
+                self._voice_streak = 0
+                self._streak_start = None
             return None
 
         seg_bytes = end - self._seg_start
-        if level > self._silence_rms:
+        if voiced:
             self._silence = 0.0
             self._last_voice_at = now
         else:
@@ -184,12 +290,14 @@ class MicBuffer:
         rate: int = 16000,
         chunk_bytes: int = 4000,
         keep_seconds: float = 45.0,
+        level_mode: LevelMode = "peak",
         on_level: Callable[[float], None] | None = None,
         logger: VoiceLogger | None = None,
     ) -> None:
         self.proc = proc
         self._chunk_bytes = chunk_bytes
         self.keep = int(rate * 2 * keep_seconds)
+        self._level_mode = level_mode
         self._on_level = on_level
         self._logger = logger
         self.chunks: deque[tuple[int, bytes]] = deque()
@@ -212,7 +320,7 @@ class MicBuffer:
             self._logger.log(msg)
 
     def _push(self, data: bytes) -> None:
-        """Append one audio frame to the rolling buffer and emit its peak level."""
+        """Append one audio frame to the rolling buffer and emit its level."""
         with self.cond:
             self.chunks.append((self.end, data))
             self.end += len(data)
@@ -220,7 +328,7 @@ class MicBuffer:
                 self.chunks.popleft()
             self.cond.notify_all()
         if self._on_level is not None:
-            self._on_level(pcm_peak_level(data))
+            self._on_level(pcm_level(data, mode=self._level_mode))
 
     def _run(self) -> None:
         stdout = self.proc.stdout

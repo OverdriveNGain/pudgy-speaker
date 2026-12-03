@@ -5,11 +5,12 @@ import subprocess
 import threading
 import time
 import wave
+from collections.abc import Callable
 from dataclasses import replace
 
 from pudgy.agent import AgentClient
 from pudgy.chime import ChimeManager
-from pudgy.config import Phase, Settings
+from pudgy.config import ChimeDirection, Phase, Settings
 from pudgy.logging import VoiceLogger
 from pudgy.loop import VoiceLoop
 from pudgy.notify import UnwokenNotifier
@@ -112,7 +113,13 @@ def _make_loop(
     spoken: list[str] = []
 
     class RecordingSpeaker(Speaker):
-        def speak(self, text: str, timing: dict[str, float] | None = None) -> None:
+        def speak(
+            self,
+            text: str,
+            timing: dict[str, float] | None = None,
+            *,
+            should_stop: Callable[[], bool] | None = None,
+        ) -> None:
             self._state.set_phase(Phase.SPEAK)
             spoken.append(text)
             if timing is not None:
@@ -394,3 +401,186 @@ def test_record_writes_wav_and_logs_transcript(
     assert loop.record(seconds=0.2) == 0
     assert (tmp_settings.state_dir / "cmd.wav").exists()
     assert any("mic check one two" in m for _, m in logger.recent_entries())
+
+
+class TestSafetyGuardrailAndProtocols:
+    def test_destructive_command_denied_and_confirmed(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        settings = replace(
+            tmp_settings,
+            seg_end_silence=0.25,
+            followup_window=0.05,
+            confirm_destructive=True,
+        )
+        spoken: list[str] = []
+        agent_calls: list[str] = []
+
+        class _ProtoChimes:
+            def ensure(self, direction: ChimeDirection = "up") -> object:
+                return None
+
+            def play(self, direction: ChimeDirection = "up") -> int:
+                return 0
+
+            def regenerate_and_play_all(self) -> int:
+                return 0
+
+        class _ProtoSpeaker:
+            def speak(
+                self,
+                text: str,
+                timing: dict[str, float] | None = None,
+                *,
+                should_stop: Callable[[], bool] | None = None,
+            ) -> None:
+                spoken.append(text)
+
+        class _ProtoAgent:
+            def ask_with_ack(
+                self,
+                text: str,
+                timing: dict[str, float] | None = None,
+            ) -> str:
+                agent_calls.append(text)
+                return "Deleted."
+
+        class _ProtoNotifier:
+            def notify(self, text: str, speech_seconds: float) -> bool:
+                return False
+
+        # Denied (no follow-up confirmation said): agent must NOT be called.
+        loop_deny = VoiceLoop(
+            settings=settings,
+            backend=FakeAudioBackend(proc=_LiveMicProc(_LiveMicStdout(_speech_then_silence()))),
+            state=state,
+            logger=logger,
+            chimes=_ProtoChimes(),
+            transcriber=FakeTranscriber(
+                ["Hey Pudgy, delete all reminders", "Hey Pudgy, delete all reminders"]
+            ),
+            speaker=_ProtoSpeaker(),
+            agent=_ProtoAgent(),
+            notifier=_ProtoNotifier(),
+        )
+        assert loop_deny.run(seconds=0.40) == 0
+        assert agent_calls == []
+        assert spoken[-1] == "Cancelled."
+
+        # Confirmed with "yes": agent IS called.
+        spoken.clear()
+        tone = tone_bytes(0.4)
+        silence = b"\x00" * int(16000 * 2 * 0.5)
+        confirm_ready = threading.Event()
+
+        class _ConfirmMicStdout(_LiveMicStdout):
+            def __init__(self) -> None:
+                super().__init__(b"")
+                self._phase = 0
+                self._initial = _speech_then_silence()
+                self._reply_audio = tone + silence
+
+            def read(self, n: int = -1) -> bytes:
+                if self.stopped:
+                    return b""
+                if self._phase == 0:
+                    if self._pos == 0:
+                        time.sleep(0.03)
+                    if self._pos < len(self._initial):
+                        chunk = self._initial[self._pos : self._pos + 4000]
+                        self._pos += len(chunk)
+                        return chunk
+                    self._phase = 1
+                    self._pos = 0
+                if self._phase == 1:
+                    if confirm_ready.is_set():
+                        if self._pos < len(self._reply_audio):
+                            chunk = self._reply_audio[self._pos : self._pos + 4000]
+                            self._pos += len(chunk)
+                            return chunk
+                        self._phase = 2
+                    time.sleep(0.01)
+                    return b"\x00" * 4000
+                time.sleep(0.01)
+                return b"\x00" * 4000
+
+        class _ConfirmSpeaker:
+            def speak(
+                self,
+                text: str,
+                timing: dict[str, float] | None = None,
+                *,
+                should_stop: Callable[[], bool] | None = None,
+            ) -> None:
+                spoken.append(text)
+                if "Say yes to confirm" in text:
+                    confirm_ready.set()
+
+        confirm_stdout = _ConfirmMicStdout()
+        loop_ok = VoiceLoop(
+            settings=replace(settings, cmd_end_silence=0.05, followup_window=0.5),
+            backend=FakeAudioBackend(proc=_LiveMicProc(confirm_stdout)),
+            state=state,
+            logger=logger,
+            chimes=_ProtoChimes(),
+            transcriber=FakeTranscriber(
+                [
+                    "Hey Pudgy, delete all reminders",
+                    "Hey Pudgy, delete all reminders",
+                    "yes",
+                ]
+            ),
+            speaker=_ConfirmSpeaker(),
+            agent=_ProtoAgent(),
+            notifier=_ProtoNotifier(),
+        )
+        assert loop_ok.run(once=True, seconds=2.0) == 0
+        assert agent_calls == ["delete all reminders"]
+        assert "Deleted." in spoken
+
+    def test_barge_in_predicate_stops_when_stop_heard(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        settings = replace(tmp_settings, barge_in=True)
+        loop, _, _, _ = _make_loop(
+            settings,
+            logger,
+            state,
+            raw_audio=b"",
+            transcripts=["stop"],
+        )
+
+        class _VoiceBurstMic:
+            dead = False
+
+            def __init__(self) -> None:
+                self._cursor = 0
+
+            def mark(self) -> int:
+                return self._cursor
+
+            def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+                if self._cursor > 0:
+                    return []
+                data = tone_bytes(0.5)
+                self._cursor = len(data)
+                return [(0, data)]
+
+            def blob(self, start: int, end: int | None = None) -> bytes:
+                return b""
+
+            def wait(self, cursor: int, timeout: float = 0.25) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        pred = loop._make_barge_in_predicate(_VoiceBurstMic(), None)
+        assert pred() is True
+        assert any("barge-in:" in m for _, m in logger.recent_entries())

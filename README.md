@@ -49,6 +49,8 @@ make logs        # tail state/voice/listen.log
 make chime       # regenerate + play both chimes
 make test        # hermetic unit tests (pytest)
 make check       # lint (ruff) + strict typecheck (mypy) + pytest
+make doctor      # preflight check (binaries, models, audio device)
+make stats       # wake/latency/rejection summary from listen.log
 make stop
 systemctl --user restart pudgy-voice      # the raw form
 journalctl --user -u pudgy-voice -f       # stdout/stderr (state/voice/run.out too)
@@ -152,6 +154,11 @@ that invites another turn reopens the window.
 | `WAKE_COOLDOWN` | `2.0` s | minimum gap between wakes |
 | `CMD_MAX` | `12.0` s | hard cap on a command recording |
 | `AGENT_KEY` | `agent:main:voice` | agent session (env `PUDGY_AGENT_SESSION`) |
+
+### Configuration & Safety
+
+Tunables in [pudgy/config.py](pudgy/config.py) can be overridden without editing code via an optional `pudgy.toml` at repo root or `PUDGY_*` environment variables (`PUDGY_CARD=auto`, `PUDGY_LEVEL_MODE=rms`, `PUDGY_MIN_VOICE_CHUNKS=2`, `PUDGY_BARGE_IN=true`, `PUDGY_CONFIRM_DESTRUCTIVE=true`, `PUDGY_TRANSLATE_CMD=...`, `PUDGY_VAD_MODEL=...`, `PUDGY_WAKE_ONNX=...`).
+Piper TTS pipelines multi-sentence replies so sentence 1 plays while sentence 2 renders, and destructive/external commands ask for spoken confirmation by default (`--no-confirm-destructive` disables).
 
 ## Troubleshooting
 

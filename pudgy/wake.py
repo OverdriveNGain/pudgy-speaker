@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import difflib
 import re
+from pathlib import Path
+from typing import Protocol
 
 # Whisper hears "pudgy" as many phonetic variants on a far-field mic (fudgy,
 # budget, pudge). Accept close phonetic matches, but require a wake prefix
@@ -79,3 +81,41 @@ def strip_wake(text: str) -> str:
         if looks_like_wake_name(clean):
             return " ".join(words[idx + 1 :]).strip(" ,.?!")
     return " ".join(words).strip(" ,.?!")
+
+
+class WakeSpotterProto(Protocol):
+    """Optional fast wake-word spotter interface (e.g. openWakeWord ONNX)."""
+
+    def score(self, pcm_s16le: bytes) -> float: ...
+
+
+class OnnxWakeSpotter:
+    """Lazy ONNX wake-word spotter adapter (returns 0.0 when model/runtime unavailable)."""
+
+    def __init__(self, model_path: Path) -> None:
+        self._model_path = model_path
+        self._session: object | None = None
+        self._unavailable = not model_path.is_file()
+
+    def score(self, pcm_s16le: bytes) -> float:
+        if self._unavailable or not pcm_s16le:
+            return 0.0
+        try:
+            import numpy as np
+
+            if self._session is None:
+                import onnxruntime as ort
+
+                self._session = ort.InferenceSession(str(self._model_path))
+            usable = len(pcm_s16le) - (len(pcm_s16le) % 2)
+            if usable <= 0:
+                return 0.0
+            pcm = np.frombuffer(pcm_s16le[:usable], dtype=np.int16).astype(np.float32)
+            run_fn = getattr(self._session, "run", None)
+            if run_fn is None:
+                return 0.0
+            out = run_fn(None, {"input": pcm[None, :]})
+            return float(out[0].ravel()[0])
+        except Exception:
+            self._unavailable = True
+            return 0.0

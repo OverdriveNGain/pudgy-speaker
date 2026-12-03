@@ -1,4 +1,4 @@
-"""Configuration, constants, and typed state enums for the Pudgy voice loop."""
+"""Configuration, constants, env/TOML overrides, and typed state enums."""
 from __future__ import annotations
 
 import os
@@ -22,6 +22,7 @@ class Phase(str, Enum):
 
 
 ChimeDirection = Literal["up", "down", "ack"]
+LevelMode = Literal["peak", "rms"]
 
 # "fup_chime" sits right after "play": both are pure speaker time on the same
 # turn (the follow-up cue is played as the reply audio ends). 2026-12-03.
@@ -42,6 +43,104 @@ TIMING_ORDER: tuple[str, ...] = (
 DEFAULT_AGENT_CMD: str = "openclaw agent --session-key {session} --message {message} --json"
 
 
+def _strip_toml_comment(raw: str) -> str:
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote == '"':
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+            continue
+        if ch == "#" and in_quote is None:
+            return raw[:idx]
+    return raw
+
+
+def _parse_toml_scalar(raw: str) -> object:
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    try:
+        if any(c in val for c in (".", "e", "E")):
+            return float(val)
+        return int(val)
+    except ValueError:
+        return val
+
+
+def _load_toml_overrides(path: Path) -> dict[str, object]:
+    """Read flat `key = value` pairs from an optional TOML file (Python 3.10+ safe)."""
+    if not path.is_file():
+        return {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    out: dict[str, object] = {}
+    for line in lines:
+        cleaned = _strip_toml_comment(line).strip()
+        if not cleaned or cleaned.startswith("["):
+            continue
+        if "=" not in cleaned:
+            continue
+        key, raw_val = cleaned.split("=", 1)
+        k = key.strip()
+        if k:
+            out[k] = _parse_toml_scalar(raw_val)
+    return out
+
+
+def _as_bool(val: object, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def _as_float(val: object, default: float) -> float:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _as_int(val: object, default: int) -> int:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError:
+            return default
+    return default
+
+
 @dataclass(frozen=True)
 class Settings:
     """Immutable runtime settings and empirically tuned thresholds."""
@@ -55,9 +154,14 @@ class Settings:
 
     # Audio capture / buffering
     card: str = "hw:1,0"
+    card_match: str = "EMEET"
     rate: int = 16000
     chunk_bytes: int = 4000  # 125 ms of 16k mono s16le
     silence_rms: float = 0.012  # ~ -38 dBFS
+    level_mode: LevelMode = "peak"
+    min_voice_chunks: int = 1
+    vad_model_path: Path | None = None
+    wake_onnx_path: Path | None = None
     preroll_seconds: float = 0.30  # audio kept before the level trigger
     buffer_seconds: float = 45.0  # rolling mic buffer (transcribe/chime windows live here)
 
@@ -94,6 +198,11 @@ class Settings:
     followup_window: float = 4.0  # Jeremy 2026-12-02: 4s to start a follow-up turn
     wake_cooldown: float = 2.0
     sentence_gap: float = 0.30  # silence between spoken sentences (Jeremy 2026-12-02)
+
+    # Interactive & safety guardrails
+    barge_in: bool = False
+    confirm_destructive: bool = True
+    translate_cmd: str | None = None
 
     # Logging
     log_max_bytes: int = 5 * 1024 * 1024  # rotate listen.log once it passes this
@@ -138,14 +247,51 @@ class Settings:
         cls,
         repo_dir: Path | None = None,
         *,
+        config_path: Path | None = None,
         agent_cmd: str | None = None,
         mock_agent: bool = False,
+        barge_in: bool | None = None,
+        confirm_destructive: bool | None = None,
     ) -> Settings:
-        """Build Settings from default repo layout and environment variables."""
+        """Build Settings with precedence: CLI kwargs > PUDGY_* env > pudgy.toml > defaults."""
         root = (repo_dir or Path(__file__).resolve().parent.parent).resolve()
         state_dir = root / "state" / "voice"
         workspace_dir = Path("~/.openclaw/workspace").expanduser()
-        agent_key = os.environ.get("PUDGY_AGENT_SESSION", "agent:main:voice")
+        toml = _load_toml_overrides(config_path or (root / "pudgy.toml"))
+
+        def pick(key: str, env_name: str, default: object) -> object:
+            if env_name in os.environ:
+                return os.environ[env_name]
+            if key in toml:
+                return toml[key]
+            return default
+
+        raw_mode = str(pick("level_mode", "PUDGY_LEVEL_MODE", "peak")).strip().lower()
+        level_mode: LevelMode = "rms" if raw_mode == "rms" else "peak"
+
+        raw_vad = pick("vad_model_path", "PUDGY_VAD_MODEL", None)
+        vad_path = Path(str(raw_vad)).expanduser() if raw_vad else None
+
+        raw_wake_onnx = pick("wake_onnx_path", "PUDGY_WAKE_ONNX", None)
+        wake_onnx = Path(str(raw_wake_onnx)).expanduser() if raw_wake_onnx else None
+
+        raw_translate = pick("translate_cmd", "PUDGY_TRANSLATE_CMD", None)
+        translate_cmd = str(raw_translate) if raw_translate else None
+
+        eff_barge_in = (
+            barge_in
+            if barge_in is not None
+            else _as_bool(pick("barge_in", "PUDGY_BARGE_IN", False), False)
+        )
+        eff_confirm = (
+            confirm_destructive
+            if confirm_destructive is not None
+            else _as_bool(
+                pick("confirm_destructive", "PUDGY_CONFIRM_DESTRUCTIVE", True),
+                True,
+            )
+        )
+
         return cls(
             repo_dir=root,
             state_dir=state_dir,
@@ -153,7 +299,32 @@ class Settings:
             log_path=state_dir / "listen.log",
             piper_model_path=state_dir / "piper" / "en_US-ryan-medium.onnx",
             notify_script_path=workspace_dir / "scripts" / "telegram_send.py",
-            agent_key=agent_key,
-            agent_cmd_template=agent_cmd or DEFAULT_AGENT_CMD,
+            card=str(pick("card", "PUDGY_CARD", "hw:1,0")),
+            card_match=str(pick("card_match", "PUDGY_CARD_MATCH", "EMEET")),
+            silence_rms=_as_float(pick("silence_rms", "PUDGY_SILENCE_RMS", 0.012), 0.012),
+            level_mode=level_mode,
+            min_voice_chunks=max(
+                1,
+                _as_int(pick("min_voice_chunks", "PUDGY_MIN_VOICE_CHUNKS", 1), 1),
+            ),
+            vad_model_path=vad_path,
+            wake_onnx_path=wake_onnx,
+            chime_volume=_as_float(pick("chime_volume", "PUDGY_CHIME_VOLUME", 0.6), 0.6),
+            wake_model_name=str(pick("wake_model_name", "PUDGY_WAKE_MODEL", "tiny.en")),
+            cmd_model_name=str(pick("cmd_model_name", "PUDGY_CMD_MODEL", "base.en")),
+            cmd_end_silence=_as_float(
+                pick("cmd_end_silence", "PUDGY_CMD_END_SILENCE", 1.2),
+                1.2,
+            ),
+            followup_window=_as_float(
+                pick("followup_window", "PUDGY_FOLLOWUP_WINDOW", 4.0),
+                4.0,
+            ),
+            barge_in=eff_barge_in,
+            confirm_destructive=eff_confirm,
+            translate_cmd=translate_cmd,
+            agent_key=str(pick("agent_key", "PUDGY_AGENT_SESSION", "agent:main:voice")),
+            agent_cmd_template=agent_cmd
+            or str(pick("agent_cmd_template", "PUDGY_AGENT_CMD", DEFAULT_AGENT_CMD)),
             mock_agent=bool(mock_agent),
         )

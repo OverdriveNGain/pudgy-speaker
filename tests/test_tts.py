@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import subprocess
 import wave
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -248,3 +249,102 @@ class TestSpeakAndFallback:
         speaker.speak("hello mac", timing)
         assert say_calls == [["/usr/bin/say", "hello mac"]]
         assert "play" in timing and timing["tts"] == 0.0
+
+    def test_pipelined_multi_sentence_plays_without_concat_and_interrupts(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        settings = replace(tmp_settings, sentence_gap=0.0)
+        fake_bin = settings.repo_dir / "piper"
+        fake_bin.write_text("", encoding="utf-8")
+        settings.piper_model_path.parent.mkdir(parents=True, exist_ok=True)
+        settings.piper_model_path.write_bytes(b"onnx")
+        piper_calls: list[str] = []
+
+        def ok_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            assert argv[0] == str(fake_bin)  # no ffmpeg concat in pipelined mode
+            out = Path(argv[argv.index("--output_file") + 1])
+            piper_calls.append(out.name)
+            _write_fake_wav(out)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        class _InterruptBackend(FakeAudioBackend):
+            def play_interruptible(
+                self,
+                path: str,
+                *,
+                volume: float = 1.0,
+                raw: bool = True,
+                should_stop: object = None,
+                poll_interval: float = 0.05,
+                timeout: float = 120.0,
+            ) -> tuple[int, bool]:
+                self.play_calls.append((path, volume, raw))
+                # Interrupt after first sentence plays.
+                return -15, True
+
+        backend = _InterruptBackend()
+        speaker = Speaker(
+            settings,
+            backend,
+            state,
+            logger,
+            nest_say_loader=lambda: None,
+            runner=ok_runner,
+            which=lambda name: str(fake_bin) if name == "piper" else None,
+        )
+        timing: dict[str, float] = {}
+        speaker.speak("First line. Second line. Third line.", timing, should_stop=lambda: False)
+        assert len(backend.play_calls) == 1
+        assert backend.play_calls[0][0].endswith("p0.wav")
+        assert "tts" in timing and "play" in timing
+
+    def test_external_translate_cmd_skips_nest_say_import(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        settings = replace(tmp_settings, translate_cmd="my-tr {text}")
+        fake_bin = settings.repo_dir / "piper"
+        fake_bin.write_text("", encoding="utf-8")
+        settings.piper_model_path.parent.mkdir(parents=True, exist_ok=True)
+        settings.piper_model_path.write_bytes(b"onnx")
+        loader_calls = 0
+
+        def fail_if_called() -> NestSayProto | None:
+            nonlocal loader_calls
+            loader_calls += 1
+            return None
+
+        rendered_text: list[bytes] = []
+
+        def byte_runner(
+            argv: list[str],
+            **kwargs: object,
+        ) -> subprocess.CompletedProcess[bytes]:
+            inp = kwargs.get("input")
+            if isinstance(inp, bytes):
+                rendered_text.append(inp)
+            _write_fake_wav(Path(argv[argv.index("--output_file") + 1]))
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        def text_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            assert argv == ["my-tr", "Kamusta"]
+            return subprocess.CompletedProcess(argv, 0, "How are you?", "")
+
+        speaker = Speaker(
+            settings,
+            FakeAudioBackend(),
+            state,
+            logger,
+            nest_say_loader=fail_if_called,
+            runner=byte_runner,
+            text_runner=text_runner,
+            which=lambda name: str(fake_bin) if name == "piper" else None,
+        )
+        speaker.speak("Kamusta")
+        assert loader_calls == 0
+        assert rendered_text == [b"How are you?"]

@@ -11,10 +11,12 @@ from pudgy.agent import AgentClient
 from pudgy.backends import AudioBackend, BackendError, get_backend
 from pudgy.chime import ChimeManager
 from pudgy.config import Settings
+from pudgy.doctor import format_doctor_report, run_doctor
 from pudgy.logging import VoiceLogger
 from pudgy.loop import VoiceLoop
 from pudgy.notify import UnwokenNotifier
 from pudgy.state import LoopState
+from pudgy.stats import format_stats, parse_log_stats
 from pudgy.transcribe import WhisperTranscriber
 from pudgy.tts import Speaker
 
@@ -22,7 +24,13 @@ from pudgy.tts import Speaker
 class CliSpeakerProto(Protocol):
     """TTS interface used by the `say` subcommand."""
 
-    def speak(self, text: str, timing: dict[str, float] | None = None) -> None: ...
+    def speak(
+        self,
+        text: str,
+        timing: dict[str, float] | None = None,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> None: ...
 
 
 class CliChimesProto(Protocol):
@@ -86,6 +94,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="plain loop, no terminal dashboard (server mode)",
     )
+    common.add_argument(
+        "--barge-in",
+        action="store_true",
+        default=None,
+        help="allow interrupting TTS playback with voice stop/wake",
+    )
+    common.add_argument(
+        "--no-confirm-destructive",
+        action="store_true",
+        help="skip spoken confirmation before destructive commands",
+    )
     ap = argparse.ArgumentParser(description="Pudgy local voice loop (M1A)", parents=[common])
     sub = ap.add_subparsers(dest="cmd", required=False)
     p_run = sub.add_parser("run", parents=[common], help="plain loop (alias for --headless)")
@@ -96,6 +115,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_say = sub.add_parser("say", parents=[common])
     p_say.add_argument("text")
     sub.add_parser("chime", parents=[common])
+    sub.add_parser("doctor", parents=[common], help="check binaries, models, and audio")
+    p_stats = sub.add_parser("stats", parents=[common], help="summarize listen.log metrics")
+    p_stats.add_argument("--days", type=int, default=None, help="limit to the last N days")
     return ap
 
 
@@ -142,18 +164,43 @@ def main(
     """Parse CLI args, validate backend, and dispatch to the requested command."""
     ap = build_parser()
     args = ap.parse_args(list(argv) if argv is not None else None)
+    confirm_override = False if args.no_confirm_destructive else None
     settings = Settings.from_env(
         agent_cmd=args.agent_cmd,
         mock_agent=bool(args.mock_agent),
+        barge_in=args.barge_in,
+        confirm_destructive=confirm_override,
     )
+    cmd = getattr(args, "cmd", None)
+
+    if cmd == "stats":
+        if not settings.log_path.exists():
+            print(f"stats: no log at {settings.log_path}")
+            return 0
+        with settings.log_path.open(encoding="utf-8") as fh:
+            stats = parse_log_stats(fh, days=getattr(args, "days", None))
+        print(format_stats(stats))
+        return 0
+
     make_backend = backend_factory or (
-        lambda name, dev: get_backend(name, dev, card=settings.card, rate=settings.rate)
+        lambda name, dev: get_backend(
+            name,
+            dev,
+            card=settings.card,
+            card_match=settings.card_match,
+            rate=settings.rate,
+        )
     )
     try:
         backend = make_backend(args.backend, args.device)
     except BackendError as exc:
         print(f"backend: {exc}", file=sys.stderr)
         return 2
+
+    if cmd == "doctor":
+        report, rc = format_doctor_report(run_doctor(settings, backend))
+        print(report)
+        return rc
 
     if args.device == "list":
         print(f"backend={backend.name} ({backend.describe()})")
@@ -168,7 +215,6 @@ def main(
         return 2
 
     loop = (loop_factory or build_loop)(settings, backend)
-    cmd = getattr(args, "cmd", None)
     if cmd == "record":
         return loop.record(float(args.seconds))
     if cmd == "say":

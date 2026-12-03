@@ -9,9 +9,12 @@ from pathlib import Path
 from pudgy.audio import (
     MicBuffer,
     SegmentDetector,
+    SpeechDetectorProto,
     amplitude_to_dbfs,
     is_pcm_wav,
+    pcm_level,
     pcm_peak_level,
+    pcm_rms_level,
     save_sample,
     scan_levels,
 )
@@ -35,6 +38,15 @@ class TestLevels:
         assert pcm_peak_level(b"\x01") == 0.0
         assert pcm_peak_level(b"\x00\x00" * 100) == 0.0
         assert pcm_peak_level(tone_bytes(0.1)) > 0.012
+
+    def test_pcm_rms_level_and_mode_dispatch(self) -> None:
+        tone = tone_bytes(0.1)
+        rms = pcm_rms_level(tone)
+        peak = pcm_peak_level(tone)
+        assert 0.012 < rms < peak
+        assert pcm_level(tone, mode="rms") == rms
+        assert pcm_level(tone, mode="peak") == peak
+        assert pcm_rms_level(b"") == 0.0
 
     def test_scan_levels_counts_speech_and_trailing_silence(self) -> None:
         tone = tone_bytes(0.25)[:4000]
@@ -211,3 +223,33 @@ class TestHelpersAndSegmentDetector:
         mic.thread.join(timeout=1.0)
         assert not mic.dead
         assert not any("capture process exited" in m for _, m in logger.recent_entries())
+
+    def test_min_voice_chunks_rejects_single_click_and_supports_custom_vad(self) -> None:
+        class _ClickDetector(SpeechDetectorProto):
+            def is_speech(self, data: bytes, level: float) -> bool:
+                return level > 0.1
+
+        det = SegmentDetector(
+            rate=16000,
+            silence_rms=0.012,
+            preroll_seconds=0.125,
+            seg_end_silence=0.25,
+            seg_max_seconds=2.0,
+            min_voice_chunks=2,
+            speech_detector=_ClickDetector(),
+        )
+        chunk = b"\x00" * 4000
+        # Single voiced frame followed by silence must NOT latch a segment.
+        assert det.feed(0, chunk, 0.0, 1.0) is None
+        assert det.feed(4000, chunk, 0.5, 1.1) is None
+        assert det.feed(8000, chunk, 0.0, 1.2) is None
+        assert det.feed(12000, chunk, 0.0, 1.3) is None
+
+        # Two consecutive voiced frames latch with the full streak preserved, then silence closes.
+        assert det.feed(16000, chunk, 0.5, 1.4) is None
+        assert det.feed(20000, chunk, 0.5, 1.5) is None
+        assert det.feed(24000, chunk, 0.0, 1.6) is None
+        seg = det.feed(28000, chunk, 0.0, 1.7)
+        assert seg is not None
+        assert seg.start == 16000
+        assert seg.end == 32000

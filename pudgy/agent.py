@@ -55,8 +55,8 @@ class AgentClient:
         """Query the agent synchronously and return plain spoken reply text."""
         prompt = (
             f"{text}\n\n"
-            "[voice device: reply in ENGLISH only, plain text, max 2 short sentences, "
-            "no markdown, no emoji, this is read aloud by TTS]"
+            "[source: voice; voice device: reply in ENGLISH only, plain text, "
+            "max 2 short sentences, no markdown, no emoji, this is read aloud by TTS]"
         )
         if self._settings.mock_agent:
             if not self._mock_logged:
