@@ -164,7 +164,8 @@ class Settings:
     vad_threshold: float = 0.5
     vad_model_path: Path | None = None
     wake_onnx_path: Path | None = None
-    wake_threshold: float = 0.35
+    wake_active: str | None = None
+    wake_threshold: float = 0.45
     preroll_seconds: float = 0.30  # audio kept before the level trigger
     buffer_seconds: float = 45.0  # rolling mic buffer (transcribe/chime windows live here)
 
@@ -267,6 +268,7 @@ class Settings:
         mock_agent: bool = False,
         barge_in: bool | None = None,
         confirm_destructive: bool | None = None,
+        wake_active: str | None = None,
     ) -> Settings:
         """Build Settings with precedence: CLI kwargs > PUDGY_* env > pudgy.toml > defaults."""
         root = (repo_dir or Path(__file__).resolve().parent.parent).resolve()
@@ -290,6 +292,15 @@ class Settings:
 
         raw_wake_onnx = pick("wake_onnx_path", "PUDGY_WAKE_ONNX", None)
         wake_onnx = Path(str(raw_wake_onnx)).expanduser() if raw_wake_onnx else None
+
+        raw_wake_active = (
+            wake_active
+            if wake_active is not None
+            else pick("wake_active", "PUDGY_WAKE_ACTIVE", None)
+        )
+        eff_wake_active = str(raw_wake_active).strip() if raw_wake_active else None
+        if eff_wake_active == "":
+            eff_wake_active = None
 
         raw_translate = pick("translate_cmd", "PUDGY_TRANSLATE_CMD", None)
         translate_cmd = str(raw_translate) if raw_translate else None
@@ -327,7 +338,8 @@ class Settings:
             vad_threshold=_as_float(pick("vad_threshold", "PUDGY_VAD_THRESHOLD", 0.5), 0.5),
             vad_model_path=vad_path,
             wake_onnx_path=wake_onnx,
-            wake_threshold=_as_float(pick("wake_threshold", "PUDGY_WAKE_THRESHOLD", 0.35), 0.35),
+            wake_active=eff_wake_active,
+            wake_threshold=_as_float(pick("wake_threshold", "PUDGY_WAKE_THRESHOLD", 0.45), 0.45),
             chime_volume=_as_float(pick("chime_volume", "PUDGY_CHIME_VOLUME", 0.6), 0.6),
             wake_model_name=str(pick("wake_model_name", "PUDGY_WAKE_MODEL", "tiny.en")),
             cmd_model_name=str(pick("cmd_model_name", "PUDGY_CMD_MODEL", "base.en")),

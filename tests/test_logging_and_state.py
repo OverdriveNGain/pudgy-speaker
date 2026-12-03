@@ -81,11 +81,21 @@ class TestLoopState:
     def test_snapshot_is_a_copy(self) -> None:
         st = LoopState()
         st.set_reply("hello", {"cmd": 1.0})
+        st.set_wake_detector("onnx:pudgy")
+        st.set_wake_score(0.84)
+        st.set_wake_words(("hey pudgy", "hello pudgy"))
         snap = st.snapshot()
         snap.timings["cmd"] = 99.0
         assert st.snapshot().timings["cmd"] == 1.0
         assert st.snapshot().turn == 1
-        assert snap.to_dict()["phase"] == "idle"
+        assert snap.wake_detector == "onnx:pudgy"
+        assert snap.last_wake_score == 0.84
+        assert snap.wake_words == ("hey pudgy", "hello pudgy")
+        dumped = snap.to_dict()
+        assert dumped["phase"] == "idle"
+        assert dumped["wake_detector"] == "onnx:pudgy"
+        assert dumped["last_wake_score"] == 0.84
+        assert dumped["wake_words"] == ["hey pudgy", "hello pudgy"]
 
     def test_concurrent_writers(self) -> None:
         st = LoopState()

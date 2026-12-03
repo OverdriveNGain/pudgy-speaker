@@ -2,7 +2,7 @@
 
 The production server runs `pudgy_voice.py run` under systemd with Linux ALSA.
 This guide covers the local laptop workflow: same `pudgy/` loop, chimes, Silero
-VAD, instant ONNX wake (`models/wake/pudgy.onnx`), and tests, using macOS
+VAD, instant ONNX wake (`models/wake/` + `models.json`), and tests, using macOS
 AVFoundation (`ffmpeg`) + `afplay`.
 
 ## 1. What to install
@@ -22,7 +22,7 @@ pip install -e ".[dev]" onnxruntime
 
 *(What's already included without extra steps:)*
 - **Smart Voice Filter (Silero VAD):** bundled inside `faster-whisper` and on by default.
-- **Instant Wake (`hey pudgy` / `okay pudgy` / `hello pudgy`):** tracked in Git under [models/wake/pudgy.onnx](../models/wake/pudgy.onnx) + [models/wake/features/](../models/wake/features).
+- **Instant Wake (`models/wake/models.json`):** all `.onnx` classifiers live in [models/wake/](../models/wake) alongside [models/wake/models.json](../models/wake/models.json) (which maps each model to its valid wake words and sets the default active model `pudgy_hey_okay_hello.onnx` for *"hey pudgy"*, *"okay pudgy"*, *"hello pudgy"*). Switch models via `--wake-model <name>`, `PUDGY_WAKE_ACTIVE`, or `wake_active` in `pudgy.toml` (displayed live in `make dev` / `make dev-mock`). Shared feature extractors live in [models/wake/features/](../models/wake/features).
 - **Chimes:** `up`, `down`, and `ack` auto-render locally into `state/voice/chime-*.wav` via `ffmpeg`.
 - **Piper voice (optional on Mac):** if `state/voice/piper/en_US-ryan-medium.onnx` + `piper` aren't installed locally, Pudgy automatically falls back to macOS `/usr/bin/say` (interruptible when `--barge-in` or `q` is used). `faster-whisper` downloads `tiny.en` and `base.en` once on first run (`~/.cache/huggingface`).
 - **`nest_say.py`:** optional OpenClaw workspace helper; missing it simply logs one `translate skipped:` line and proceeds cleanly in English.
@@ -66,7 +66,7 @@ Common flags work either before or after a subcommand:
 You can also tune settings without editing code via a repo-root `pudgy.toml` (or `PUDGY_*` env vars):
 
 ```toml
-wake_threshold = 0.35   # lower = more sensitive, higher = fewer false alarms
+wake_threshold = 0.45   # lower = more sensitive, higher = fewer false alarms
 vad_enabled = true      # Silero human-voice filter
 barge_in = true
 ```

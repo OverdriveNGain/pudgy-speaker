@@ -1,6 +1,7 @@
 """Tests for wake-word matching and wake-phrase stripping."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,10 +13,13 @@ from pudgy.logging import VoiceLogger
 from pudgy.wake import (
     OnnxWakeSpotter,
     is_wake,
+    load_wake_registry,
     looks_like_wake_name,
     resolve_wake_feature_models,
     resolve_wake_onnx_models,
     strip_wake,
+    wake_words_for_models,
+    wake_words_for_names,
 )
 
 
@@ -244,3 +248,54 @@ def test_onnx_wake_spotter_handles_missing_features_dir(
     spotter = OnnxWakeSpotter([m1], features_dir=tmp_path / "missing_feats", logger=logger)
     assert spotter.ready is False
     assert any("feature extractors missing" in m for _, m in logger.recent_entries())
+
+
+def test_wake_registry_active_selection_and_wake_words(tmp_path: Path) -> None:
+    wake_dir = tmp_path / "wake"
+    wake_dir.mkdir()
+    m1 = wake_dir / "model_a.onnx"
+    m2 = wake_dir / "model_b.onnx"
+    m1.write_bytes(b"a")
+    m2.write_bytes(b"b")
+    manifest = {
+        "active": "model_b.onnx",
+        "models": {
+            "model_a.onnx": {"wake_words": ["hey pudgy", "okay pudgy"]},
+            "model_b.onnx": {"wake_words": ["hey pudgy", "okay pudgy", "hello pudgy"]},
+        },
+    }
+    (wake_dir / "models.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    reg = load_wake_registry(wake_dir)
+    assert reg.active == ("model_b.onnx",)
+    assert resolve_wake_onnx_models(None, wake_dir) == (m2,)
+    assert resolve_wake_onnx_models(None, wake_dir, active="model_a") == (m1,)
+    assert resolve_wake_onnx_models(None, wake_dir, active="all") == (m1, m2)
+    assert resolve_wake_onnx_models(None, wake_dir, active="missing_model") == ()
+    assert wake_words_for_models((m2,), reg) == ("hey pudgy", "okay pudgy", "hello pudgy")
+    assert wake_words_for_names(("model_a", "model_b"), reg) == (
+        "hey pudgy",
+        "okay pudgy",
+        "hello pudgy",
+    )
+
+    # Corrupt models.json is tolerated gracefully without crashing.
+    bad_dir = tmp_path / "bad_wake"
+    bad_dir.mkdir()
+    (bad_dir / "models.json").write_text("{not valid json", encoding="utf-8")
+    m_fallback = bad_dir / "solo.onnx"
+    m_fallback.write_bytes(b"s")
+    assert load_wake_registry(bad_dir).models == {}
+    assert resolve_wake_onnx_models(None, bad_dir) == (m_fallback,)
+
+
+def test_repo_models_wake_manifest_resolves_active_model() -> None:
+    repo_wake_dir = Path(__file__).resolve().parent.parent / "models" / "wake"
+    reg = load_wake_registry(repo_wake_dir)
+    assert reg.active
+    active_paths = resolve_wake_onnx_models(None, repo_wake_dir)
+    assert len(active_paths) >= 1
+    assert all(path.is_file() for path in active_paths)
+    words = wake_words_for_models(active_paths, reg)
+    assert "hey pudgy" in words
+    assert "hello pudgy" in words

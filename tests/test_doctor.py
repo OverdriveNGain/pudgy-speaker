@@ -159,3 +159,43 @@ class TestDoctor:
         assert rc == 1
         assert "[FAIL] pkg:faster_whisper" in report
         assert "[FAIL] backend" in report
+
+    def test_doctor_reports_registered_wake_words_and_missing_active_model(
+        self,
+        tmp_settings: Settings,
+    ) -> None:
+        tmp_settings.models_wake_dir.mkdir(parents=True, exist_ok=True)
+        (tmp_settings.models_wake_dir / "m1.onnx").write_bytes(b"1")
+        (tmp_settings.models_wake_dir / "m2.onnx").write_bytes(b"2")
+        (tmp_settings.models_wake_dir / "models.json").write_text(
+            '{"active": "m1.onnx", "models": {"m1.onnx": {"wake_words": ["hey pudgy"]}, '
+            '"m2.onnx": {"wake_words": ["okay pudgy"]}}}',
+            encoding="utf-8",
+        )
+        tmp_settings.wake_features_dir.mkdir(parents=True, exist_ok=True)
+        (tmp_settings.wake_features_dir / "melspectrogram.onnx").write_bytes(b"m")
+        (tmp_settings.wake_features_dir / "embedding_model.onnx").write_bytes(b"e")
+
+        s_ok = replace(tmp_settings, mock_agent=True)
+        rep_ok, rc_ok = format_doctor_report(
+            run_doctor(
+                s_ok,
+                DarwinBackend(),
+                which=lambda name: f"/usr/bin/{name}",
+                module_exists=lambda _: True,
+            )
+        )
+        assert rc_ok == 0
+        assert "m1.onnx (hey pudgy) [2 registered]" in rep_ok
+
+        s_missing = replace(tmp_settings, mock_agent=True, wake_active="nonexistent")
+        rep_fail, rc_fail = format_doctor_report(
+            run_doctor(
+                s_missing,
+                DarwinBackend(),
+                which=lambda name: f"/usr/bin/{name}",
+                module_exists=lambda _: True,
+            )
+        )
+        assert rc_fail == 1
+        assert "active model not found: nonexistent" in rep_fail

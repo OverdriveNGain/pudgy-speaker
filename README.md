@@ -10,7 +10,7 @@ speech-to-text transcription, and Piper TTS all run locally.
 ```text
 mic (always on) ──► MicBuffer thread (rolling 45 s buffer, absolute byte offsets)
                      │
-                     ├─ instant ONNX wake (`models/wake/pudgy.onnx`, pure onnxruntime)
+                     ├─ instant ONNX wake (`models/wake/*.onnx` via `models.json`, pure onnxruntime)
                      │      └─ hit ⇒ 0.62 s `up` chime ⇒ command capture
                      │
                      └─ fallback Whisper wake (`tiny.en`, Silero VAD + loudness gate)
@@ -127,11 +127,14 @@ MacBook setup and laptop workflow: **[docs/DEV.md](docs/DEV.md)**.
   low-level background chatter. Falls back to the loudness gate with a logged
   warning if ONNX fails.
 - **Instant Wake (`openWakeWord` pure ONNX, [pudgy/wake.py](pudgy/wake.py)).**
-  Automatically loads custom `.onnx` wake classifiers from `models/wake/`
-  (tracked in Git — [models/wake/pudgy.onnx](models/wake/pudgy.onnx) for *"hey
-  pudgy"* / *"okay pudgy"* / *"hello pudgy"*, provenance in
-  [models/wake/source.txt](models/wake/source.txt)) and `state/voice/wake/`,
-  streaming 80 ms frames through bundled Apache-2.0 feature extractors in
+  All custom `.onnx` wake classifiers live together in
+  [models/wake/](models/wake) and are registered with their supported wake words
+  in [models/wake/models.json](models/wake/models.json) (provenance in
+  [models/wake/source.txt](models/wake/source.txt)). Which model is active comes
+  from config (`--wake-model` / `PUDGY_WAKE_ACTIVE` / `pudgy.toml` `wake_active` /
+  `models.json` `"active"`, currently `pudgy_hey_okay_hello.onnx` for *"hey
+  pudgy"* / *"okay pudgy"* / *"hello pudgy"*). Audio streams in 80 ms frames
+  through bundled Apache-2.0 feature extractors in
   [models/wake/features/](models/wake/features) using `onnxruntime` + `numpy`
   with **zero extra pip packages** needed. On hit, it chimes immediately without
   transcribing room/TV chatter. When no custom `.onnx` models are present,
@@ -182,8 +185,9 @@ Precedence: **CLI flags > `PUDGY_*` env vars (non-empty) > optional repo-root `p
 | `vad_enabled` | `PUDGY_VAD_ENABLED` | `true` | Enable Silero VAD human-speech gating |
 | `vad_threshold` | `PUDGY_VAD_THRESHOLD` | `0.5` | Silero VAD speech probability cutoff (`0..1`) |
 | `vad_model_path` | `PUDGY_VAD_MODEL` | unset | Custom Silero ONNX path (auto-discovers bundled model when unset) |
-| `wake_onnx_path` | `PUDGY_WAKE_ONNX` | unset | Custom wake `.onnx` file or dir (auto-loads `state/voice/wake/` & `models/wake/`) |
-| `wake_threshold` | `PUDGY_WAKE_THRESHOLD` | `0.35` | ONNX wake classifier threshold (raise for fewer false triggers, lower for more range) |
+| `wake_onnx_path` | `PUDGY_WAKE_ONNX` | unset | Custom wake `.onnx` file or dir (overrides `models.json` active lookup) |
+| `wake_active` | `PUDGY_WAKE_ACTIVE` | unset | Active ONNX model filename/stem from `models/wake/models.json` (or `"all"`; overridden by `--wake-model`) |
+| `wake_threshold` | `PUDGY_WAKE_THRESHOLD` | `0.45` | ONNX wake classifier threshold (raise for fewer false triggers, lower for more range) |
 | `chime_volume` | `PUDGY_CHIME_VOLUME` | `0.6` | Chime playback volume (−4.5 dB) |
 | `wake_model_name` | `PUDGY_WAKE_MODEL` | `"tiny.en"` | Whisper model for fallback wake pass (`fast=True`) |
 | `cmd_model_name` | `PUDGY_CMD_MODEL` | `"base.en"` | Whisper model for command & follow-up transcription |
@@ -205,7 +209,7 @@ For coding agents, OpenClaw skills, or automated diagnostics working with this r
 
 - [pudgy_voice.py](pudgy_voice.py) — thin root entrypoint kept stable for `deploy/pudgy-voice.service`.
 - [pudgy/](pudgy) — typed Python 3.10+ package (`config`, `logging`, `state`, `backends`, `audio`, `wake`, `text`, `chime`, `transcribe`, `tts`, `agent`, `capture`, `notify`, `loop`, `ui`, `cli`, `doctor`, `stats`).
-- [models/wake/](models/wake) — tracked `openWakeWord` `.onnx` wake classifiers (`pudgy.onnx`) and shared `features/` extractors.
+- [models/wake/](models/wake) — tracked `openWakeWord` `.onnx` wake classifiers, `models.json` registry (model -> wake words + active selector), and shared `features/` extractors.
 - [tests/](tests) — 251 hermetic unit tests (zero mic/audio/network hardware required).
 - `state/voice/` (gitignored) — runtime `listen.log` (rotates at 5 MB to `listen.log.1`), cached chimes, Piper ONNX voice, `accepts/` (last 20 wake clips), `cmd.wav`.
 

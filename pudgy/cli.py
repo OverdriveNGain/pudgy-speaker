@@ -112,6 +112,11 @@ def _make_common_parser(*, suppress_defaults: bool) -> argparse.ArgumentParser:
         default=false_default,
         help="skip spoken confirmation before destructive commands",
     )
+    common.add_argument(
+        "--wake-model",
+        default=none_default,
+        help='active ONNX wake model name from models/wake/models.json (or "all")',
+    )
     return common
 
 
@@ -122,7 +127,8 @@ modes & assets:
   flags              common flags work either before or after a subcommand
   config precedence  CLI flags > PUDGY_* env vars > pudgy.toml > defaults
   bundled/tracked    Silero VAD auto-loads from faster-whisper; custom ONNX wake models
-                     auto-load from models/wake/ (e.g. pudgy.onnx) and state/voice/wake/
+                     live in models/wake/ (registered with wake words in models.json,
+                     active selected via --wake-model / PUDGY_WAKE_ACTIVE / models.json)
 
 examples:
   pudgy_voice.py --mock-agent                offline dev UI with canned agent replies
@@ -254,6 +260,7 @@ def main(
         mock_agent=bool(args.mock_agent),
         barge_in=args.barge_in,
         confirm_destructive=confirm_override,
+        wake_active=getattr(args, "wake_model", None),
     )
     cmd = getattr(args, "cmd", None)
 

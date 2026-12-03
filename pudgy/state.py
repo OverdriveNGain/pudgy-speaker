@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from pudgy.config import Phase
@@ -33,6 +33,9 @@ class LoopSnapshot:
     agent: str
     last_error: str
     now: float
+    wake_detector: str = ""
+    last_wake_score: float | None = None
+    wake_words: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """Convert to a JSON-serializable dict for diagnostic dumps."""
@@ -53,6 +56,9 @@ class LoopSnapshot:
             "agent": self.agent,
             "last_error": self.last_error,
             "now": self.now,
+            "wake_detector": self.wake_detector,
+            "last_wake_score": self.last_wake_score,
+            "wake_words": list(self.wake_words),
         }
 
 
@@ -83,6 +89,9 @@ class LoopState:
         self.device: str = ""
         self.agent: str = agent
         self.last_error: str = ""
+        self.wake_detector: str = ""
+        self.last_wake_score: float | None = None
+        self.wake_words: tuple[str, ...] = ()
 
     def set_phase(self, phase: Phase) -> None:
         with self._lock:
@@ -134,6 +143,18 @@ class LoopState:
         with self._lock:
             self.last_error = text or ""
 
+    def set_wake_detector(self, label: str) -> None:
+        with self._lock:
+            self.wake_detector = label
+
+    def set_wake_score(self, score: float | None) -> None:
+        with self._lock:
+            self.last_wake_score = score
+
+    def set_wake_words(self, words: Sequence[str]) -> None:
+        with self._lock:
+            self.wake_words = tuple(words)
+
     def snapshot(self) -> LoopSnapshot:
         """Return a copied snapshot so callers never hold the lock or mutate state."""
         with self._lock:
@@ -154,4 +175,7 @@ class LoopState:
                 agent=self.agent,
                 last_error=self.last_error,
                 now=self._clock(),
+                wake_detector=self.wake_detector,
+                last_wake_score=self.last_wake_score,
+                wake_words=self.wake_words,
             )

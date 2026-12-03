@@ -35,8 +35,10 @@ from pudgy.wake import (
     OnnxWakeSpotter,
     WakeSpotterProto,
     is_wake,
+    load_wake_registry,
     resolve_wake_onnx_models,
     strip_wake,
+    wake_words_for_names,
 )
 
 
@@ -441,6 +443,7 @@ class VoiceLoop:
             logger=self.logger,
         )
         self.state.count_wake()
+        self.state.set_wake_score(score)
         self.state.set_transcript(wake_name)
         self.state.set_phase(Phase.WAKE)
         self.logger.log(f"WAKE (onnx): {wake_name!r} score={score:.2f}")
@@ -512,6 +515,7 @@ class VoiceLoop:
             self.settings.wake_onnx_path,
             self.settings.wake_dir,
             self.settings.models_wake_dir,
+            active=self.settings.wake_active,
         )
         if not paths:
             return None
@@ -536,6 +540,37 @@ class VoiceLoop:
         for direction in ("up", "down", "ack"):
             self.chimes.ensure(direction)
 
+        speech_detector = self._build_speech_detector()
+        wake_spotter = self._build_wake_spotter()
+        reg_dirs = [self.settings.wake_dir, self.settings.models_wake_dir]
+        if self.settings.wake_onnx_path is not None:
+            extra_dir = (
+                self.settings.wake_onnx_path
+                if self.settings.wake_onnx_path.is_dir()
+                else self.settings.wake_onnx_path.parent
+            )
+            reg_dirs.insert(0, extra_dir)
+        registry = load_wake_registry(*reg_dirs)
+        if wake_spotter is not None:
+            names = ", ".join(wake_spotter.model_names)
+            words = wake_words_for_names(wake_spotter.model_names, registry)
+            self.state.set_wake_detector(f"onnx:{names}")
+            self.state.set_wake_words(words)
+            words_note = f" words=[{', '.join(words)}]" if words else ""
+            self.logger.log(
+                f"wake: instant ONNX active ({names}, "
+                f"threshold={self.settings.wake_threshold:.2f}){words_note}"
+            )
+        else:
+            self.state.set_wake_detector(f"whisper:{self.settings.wake_model_name}")
+            self.state.set_wake_words(("hey pudgy", "okay pudgy", "hi pudgy"))
+            requested = self.settings.wake_active or ", ".join(registry.active)
+            if requested:
+                self.logger.log(
+                    f"wake: configured ONNX model '{requested}' unavailable; "
+                    f"using Whisper ({self.settings.wake_model_name})"
+                )
+
         t_warm = self._perf_clock()
         self.transcriber.warm()
         self.logger.log(
@@ -543,17 +578,10 @@ class VoiceLoop:
             f"{self.settings.cmd_model_name} in {self._perf_clock() - t_warm:.2f}s"
         )
 
-        speech_detector = self._build_speech_detector()
-        wake_spotter = self._build_wake_spotter()
         if isinstance(speech_detector, SileroVadDetector):
             self.logger.log(
                 f"vad: Silero VAD enabled (threshold={self.settings.vad_threshold:.2f}, "
                 f"silence_rms={self.settings.silence_rms})"
-            )
-        if wake_spotter is not None:
-            self.logger.log(
-                f"wake: instant ONNX active ({', '.join(wake_spotter.model_names)}, "
-                f"threshold={self.settings.wake_threshold:.2f})"
             )
 
         proc = self.open_mic()

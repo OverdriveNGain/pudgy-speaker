@@ -901,7 +901,10 @@ class TestInstantWakeSpotterAndVad:
         assert spoken == ["It is 1 PM."]
         assert str(settings.chime_up_path) in [p for p, _, _ in gate_backend.play_calls]
         assert spotter.resets >= 1
-        assert state.snapshot().wakes == 1
+        snap = state.snapshot()
+        assert snap.wakes == 1
+        assert snap.wake_detector == "onnx:hey_pudgy"
+        assert snap.last_wake_score == 0.91
         assert any("WAKE (onnx): 'hey_pudgy'" in m for _, m in logger.recent_entries())
         assert not any("notify: sent" in m for _, m in logger.recent_entries())
 

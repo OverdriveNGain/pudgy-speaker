@@ -33,6 +33,9 @@ def _snapshot(
     reply: str = "",
     last_error: str = "",
     timings: dict[str, float] | None = None,
+    wake_detector: str = "",
+    last_wake_score: float | None = None,
+    wake_words: tuple[str, ...] = (),
 ) -> LoopSnapshot:
     now = time.time()
     return LoopSnapshot(
@@ -52,6 +55,9 @@ def _snapshot(
         agent="agent:main:voice",
         last_error=last_error,
         now=now,
+        wake_detector=wake_detector,
+        last_wake_score=last_wake_score,
+        wake_words=wake_words,
     )
 
 
@@ -128,6 +134,58 @@ class TestRender:
         assert all(len(line) == 80 for line in clipped)
         assert "error  mic lost" in "\n".join(clipped)
 
+    def test_wake_sensitivity_and_vad_row_rendered(self) -> None:
+        initial = pv_ui.render(
+            _snapshot(
+                wake_detector="onnx:pudgy_hey_okay_hello",
+                wake_words=("hey pudgy", "okay pudgy", "hello pudgy"),
+            ),
+            [],
+            100,
+            30,
+            wake_threshold=0.45,
+            vad_enabled=True,
+            vad_threshold=0.5,
+        )
+        wake_row = next(ln for ln in initial if ln.startswith(" wake "))
+        words_row = next(ln for ln in initial if ln.startswith(" words "))
+        assert "onnx:pudgy_hey_okay_hello" in wake_row
+        assert "thr 0.45" in wake_row
+        assert "vad 0.50" in wake_row
+        assert "(lower=more sensitive)" in wake_row
+        assert "hey pudgy, okay pudgy, hello pudgy" in words_row
+        assert "wake onnx:pudgy_hey_okay" in initial[-1]
+
+        tiny = pv_ui.render(
+            _snapshot(
+                wake_detector="onnx:pudgy_hey_okay_hello",
+                wake_words=("hey pudgy", "okay pudgy", "hello pudgy"),
+            ),
+            [],
+            40,
+            10,
+        )
+        assert len(tiny) == 10
+        assert all(len(line) == 40 for line in tiny)
+
+        after_wake = pv_ui.render(
+            _snapshot(
+                wake_detector="onnx:pudgy_hey_okay_hello",
+                last_wake_score=0.91,
+                wake_words=("hey pudgy", "okay pudgy", "hello pudgy"),
+            ),
+            [],
+            100,
+            30,
+            wake_threshold=0.45,
+            vad_enabled=False,
+            vad_threshold=0.5,
+        )
+        after_row = next(ln for ln in after_wake if ln.startswith(" wake "))
+        assert "thr 0.45" in after_row
+        assert "last 0.91" in after_row
+        assert "vad off" in after_row
+
 
 class TestController:
     def test_key_actions(
@@ -149,7 +207,11 @@ class TestController:
         state.set_phase(Phase.THINK)
         ctl.handle("d")
         assert "dev ui: state dump" in tmp_settings.log_path.read_text(encoding="utf-8")
-        assert len(ctl.frame(88, 24)) == 24
+        frame = ctl.frame(100, 24)
+        assert len(frame) == 24
+        wake_row = next(ln for ln in frame if ln.startswith(" wake "))
+        assert f"thr {tmp_settings.wake_threshold:.2f}" in wake_row
+        assert "vad off" in wake_row  # tmp_settings disables VAD for synthetic tones
         ctl.handle("q")
         assert ctl.quit
 
@@ -441,6 +503,11 @@ class TestCliAndHeadlessIsolation:
         pre_rec = ap.parse_args(["--device", ":1", "record", "--seconds", "2"])
         assert pre_rec.device == ":1"
         assert pre_rec.seconds == 2.0
+
+        pre_wake = ap.parse_args(["--wake-model", "pudgy_hey_okay", "run"])
+        assert pre_wake.wake_model == "pudgy_hey_okay"
+        post_wake = ap.parse_args(["run", "--wake-model", "all"])
+        assert post_wake.wake_model == "all"
 
         # doctor runs even when backend.check() fails and reports exit code 1.
         class _BadCheckBackend(FakeAudioBackend):

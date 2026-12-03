@@ -13,7 +13,12 @@ from typing import Literal
 from pudgy.audio import discover_bundled_silero_vad, is_pcm_wav
 from pudgy.backends import AudioBackend, BackendError
 from pudgy.config import Settings
-from pudgy.wake import resolve_wake_feature_models, resolve_wake_onnx_models
+from pudgy.wake import (
+    load_wake_registry,
+    resolve_wake_feature_models,
+    resolve_wake_onnx_models,
+    wake_words_for_models,
+)
 
 CheckStatus = Literal["ok", "warn", "fail"]
 
@@ -147,17 +152,36 @@ def run_doctor(
         settings.wake_onnx_path,
         settings.wake_dir,
         settings.models_wake_dir,
+        active=settings.wake_active,
     )
+    reg_dirs = [settings.wake_dir, settings.models_wake_dir]
+    if settings.wake_onnx_path is not None:
+        reg_dirs.insert(
+            0,
+            settings.wake_onnx_path
+            if settings.wake_onnx_path.is_dir()
+            else settings.wake_onnx_path.parent,
+        )
+    registry = load_wake_registry(*reg_dirs)
     features = resolve_wake_feature_models(settings.wake_features_dir)
     ort_ok_wake = module_exists("onnxruntime")
+    requested_wake = settings.wake_active or ", ".join(registry.active)
     if settings.wake_onnx_path is not None and not wake_models:
         results.append(
             CheckResult("wake:onnx", "fail", f"model not found: {settings.wake_onnx_path}")
         )
+    elif not wake_models and requested_wake:
+        results.append(
+            CheckResult("wake:onnx", "fail", f"active model not found: {requested_wake}")
+        )
     elif wake_models:
         names = ", ".join(p.name for p in wake_models)
+        words = wake_words_for_models(wake_models, registry)
+        words_note = f" ({', '.join(words)})" if words else ""
+        reg_note = f" [{len(registry.models)} registered]" if registry.models else ""
+        detail = f"{names}{words_note}{reg_note}"
         if features is not None and ort_ok_wake:
-            results.append(CheckResult("wake:onnx", "ok", names))
+            results.append(CheckResult("wake:onnx", "ok", detail))
         else:
             missing_wake = [
                 label
@@ -168,7 +192,7 @@ def run_doctor(
                 if not ok
             ]
             results.append(
-                CheckResult("wake:onnx", "fail", f"{names} ({', '.join(missing_wake)})")
+                CheckResult("wake:onnx", "fail", f"{detail} ({', '.join(missing_wake)})")
             )
     else:
         if features is not None and ort_ok_wake:

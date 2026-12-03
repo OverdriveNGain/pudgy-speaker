@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import difflib
+import json
 import re
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -91,17 +92,171 @@ def strip_wake(text: str) -> str:
     return " ".join(words).strip(" ,.?!")
 
 
+@dataclass(frozen=True)
+class WakeModelEntry:
+    """Metadata for a single registered ONNX wake classifier."""
+
+    filename: str
+    wake_words: tuple[str, ...] = ()
+    source: str = ""
+    date: str = ""
+
+
+@dataclass(frozen=True)
+class WakeRegistry:
+    """Merged wake model manifest loaded from `models.json` across search directories."""
+
+    active: tuple[str, ...] = ()
+    models: dict[str, WakeModelEntry] = field(default_factory=dict)
+    manifest_path: Path | None = None
+
+
+def _normalize_active_tokens(raw: object) -> tuple[str, ...]:
+    items: list[str] = []
+    if isinstance(raw, str):
+        items.extend(part.strip() for part in raw.split(","))
+    elif isinstance(raw, (list, tuple)):
+        for elem in raw:
+            if isinstance(elem, str):
+                items.extend(part.strip() for part in elem.split(","))
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in items:
+        if not token:
+            continue
+        if token.lower() in ("all", "*"):
+            return ("*",)
+        filename = token if token.endswith(".onnx") else f"{token}.onnx"
+        if filename not in seen:
+            seen.add(filename)
+            out.append(filename)
+    return tuple(out)
+
+
+def load_wake_registry(*search_dirs: Path) -> WakeRegistry:
+    """Load and merge `models.json` manifests (earlier directories take precedence)."""
+    active: tuple[str, ...] = ()
+    models: dict[str, WakeModelEntry] = {}
+    manifest_path: Path | None = None
+
+    for folder in search_dirs:
+        if not folder.is_dir():
+            continue
+        candidate = folder / "models.json"
+        if not candidate.is_file():
+            continue
+        try:
+            payload = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if manifest_path is None:
+            manifest_path = candidate
+        if not active:
+            parsed_active = _normalize_active_tokens(payload.get("active"))
+            if parsed_active:
+                active = parsed_active
+        raw_models = payload.get("models")
+        if isinstance(raw_models, dict):
+            for key, raw_entry in raw_models.items():
+                if not isinstance(key, str) or not isinstance(raw_entry, dict):
+                    continue
+                filename = key.strip()
+                if not filename:
+                    continue
+                if not filename.endswith(".onnx"):
+                    filename = f"{filename}.onnx"
+                if filename in models:
+                    continue
+                raw_words = raw_entry.get("wake_words")
+                words: list[str] = []
+                if isinstance(raw_words, (list, tuple)):
+                    for w in raw_words:
+                        if isinstance(w, str) and w.strip():
+                            words.append(w.strip())
+                src = raw_entry.get("source")
+                date = raw_entry.get("date")
+                models[filename] = WakeModelEntry(
+                    filename=filename,
+                    wake_words=tuple(words),
+                    source=src.strip() if isinstance(src, str) else "",
+                    date=date.strip() if isinstance(date, str) else "",
+                )
+
+    return WakeRegistry(active=active, models=models, manifest_path=manifest_path)
+
+
+def _lookup_entry(name: str, registry: WakeRegistry) -> WakeModelEntry | None:
+    if name in registry.models:
+        return registry.models[name]
+    with_ext = name if name.endswith(".onnx") else f"{name}.onnx"
+    if with_ext in registry.models:
+        return registry.models[with_ext]
+    stem = Path(name).stem
+    for entry in registry.models.values():
+        if Path(entry.filename).stem == stem:
+            return entry
+    return None
+
+
+def wake_words_for_names(
+    model_names: Sequence[str],
+    registry: WakeRegistry,
+) -> tuple[str, ...]:
+    """Return deduplicated registered wake words for the given model stems or filenames."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in model_names:
+        entry = _lookup_entry(name, registry)
+        if entry is None:
+            continue
+        for word in entry.wake_words:
+            if word not in seen:
+                seen.add(word)
+                out.append(word)
+    return tuple(out)
+
+
+def wake_words_for_models(
+    model_paths: Sequence[Path],
+    registry: WakeRegistry,
+) -> tuple[str, ...]:
+    """Return deduplicated registered wake words for the given `.onnx` model paths."""
+    return wake_words_for_names([path.name for path in model_paths], registry)
+
+
 def resolve_wake_onnx_models(
     wake_onnx_path: Path | None,
     *search_dirs: Path,
+    active: str | None = None,
 ) -> tuple[Path, ...]:
-    """Resolve custom wake `.onnx` paths from explicit config or drop-in directories."""
+    """Resolve active wake `.onnx` paths from config, `models.json`, or drop-in dirs."""
     if wake_onnx_path is not None:
         if wake_onnx_path.is_dir():
             return tuple(sorted(wake_onnx_path.glob("*.onnx")))
         if wake_onnx_path.is_file():
             return (wake_onnx_path,)
         return ()
+
+    registry = load_wake_registry(*search_dirs)
+    selector = _normalize_active_tokens(active) if active and active.strip() else registry.active
+
+    if selector and selector != ("*",):
+        found_selected: list[Path] = []
+        seen_selected: set[str] = set()
+        for filename in selector:
+            if filename in seen_selected:
+                continue
+            for folder in search_dirs:
+                if not folder.is_dir():
+                    continue
+                candidate = folder / filename
+                if candidate.is_file():
+                    seen_selected.add(filename)
+                    found_selected.append(candidate)
+                    break
+        return tuple(found_selected)
 
     seen_names: set[str] = set()
     found: list[Path] = []

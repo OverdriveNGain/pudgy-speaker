@@ -31,6 +31,7 @@ HELP_LINES: tuple[str, ...] = (
     "",
     "  bare run = this dashboard; --headless / run = plain server loop",
     "  --mock-agent (offline), --barge-in, --no-confirm-destructive",
+    "  --wake-model <name> (pick active ONNX wake model from models.json or 'all')",
     "  --backend linux|darwin, --device :default|list (macOS) / hw:1,0|auto (Linux)",
     "  overrides: CLI flags > PUDGY_* env vars > pudgy.toml > defaults",
 )
@@ -169,6 +170,9 @@ def render(
     help_on: bool = False,
     silence_rms: float = 0.012,
     wake_model_name: str = "tiny.en",
+    wake_threshold: float = 0.45,
+    vad_enabled: bool = True,
+    vad_threshold: float = 0.5,
 ) -> list[str]:
     """Pure dashboard layout: N lines, each exactly `width` characters."""
     width = max(40, int(width))
@@ -178,6 +182,22 @@ def render(
     dwell = now - state.phase_at
     backend = state.backend or "?"
     uptime = _uptime(now - state.started)
+    wake_label = state.wake_detector or wake_model_name
+    vad_label = f"{vad_threshold:.2f}" if vad_enabled else "off"
+    if state.last_wake_score is not None:
+        wake_row = (
+            f" wake   {wake_label}"
+            f"   thr {wake_threshold:.2f}"
+            f"   last {state.last_wake_score:.2f}"
+            f"   vad {vad_label}"
+        )
+    else:
+        wake_row = (
+            f" wake   {wake_label}"
+            f"   thr {wake_threshold:.2f}"
+            f"   vad {vad_label}"
+            "   (lower=more sensitive)"
+        )
 
     left = f" PUDGY DEV  |  {phase}  ({dwell:.1f}s)"
     right = f"turns {state.turn}  wakes {state.wakes}  up {uptime} "
@@ -199,15 +219,22 @@ def render(
             f"   {backend}",
             width,
         ),
-        _fit(" say    " + _clip(state.transcript or "-", width - 9), width),
-        _fit(" reply  " + _clip(state.reply or "-", width - 9), width),
+        _fit(wake_row, width),
     ]
+    if state.wake_words:
+        body.append(_fit(" words  " + _clip(", ".join(state.wake_words), width - 9), width))
+    body.extend(
+        [
+            _fit(" say    " + _clip(state.transcript or "-", width - 9), width),
+            _fit(" reply  " + _clip(state.reply or "-", width - 9), width),
+        ]
+    )
     if state.last_error:
         body.append(_fit(" error  " + _clip(state.last_error, width - 9), width))
 
     footer = _fit(
         f" backend {backend}"
-        f"  |  wake {wake_model_name}"
+        f"  |  wake {_clip(wake_label, 20)}"
         "  |  q quit  l log filter  d dump  r reset meter  ? help",
         width,
     )
@@ -288,6 +315,9 @@ class Controller:
             help_on=self.help_on,
             silence_rms=self._settings.silence_rms,
             wake_model_name=self._settings.wake_model_name,
+            wake_threshold=self._settings.wake_threshold,
+            vad_enabled=self._settings.vad_enabled,
+            vad_threshold=self._settings.vad_threshold,
         )
 
 
