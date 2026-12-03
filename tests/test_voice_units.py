@@ -474,10 +474,17 @@ from tests.test_voice_latency import (  # noqa: E402
 from tests.test_voice_backends import (  # noqa: E402
     AgentCommandTest, BackendCheckTest, BackendSelectionTest,
     DarwinArgvTest, LinuxArgvPinnedTest, SetBackendTest)
+# Stage 2 dev dashboard (2026-12-03): pure render, LoopState, keys, and the
+# --headless isolation guarantee (never imports pv_ui/curses).
+from tests.test_voice_ui import (  # noqa: E402
+    ControllerTest, HeadlessIsolationTest, LoopStateTest, MainUiLifecycleTest,
+    RenderTest)
 
 # Referenced so pyflakes stays clean; unittest collects them because they are
 # bound in this module's namespace (that is what loadTestsFromModule scans).
 _EXTRA_TEST_CASES = (NeedsMoreSpeechTest, FmtTimingTest, AskWithAckTest,
                      CaptureEndpointTest, BackendSelectionTest,
                      LinuxArgvPinnedTest, DarwinArgvTest, BackendCheckTest,
-                     SetBackendTest, AgentCommandTest)
+                     SetBackendTest, AgentCommandTest, RenderTest,
+                     LoopStateTest, ControllerTest, HeadlessIsolationTest,
+                     MainUiLifecycleTest)

@@ -54,21 +54,21 @@ from pv_backends import BackendError
 
 # Everything runtime lives inside this repo; `state/` is gitignored.
 REPO = os.path.dirname(os.path.abspath(__file__))
-STATE = os.path.join(REPO, "state", "voice")
+STATE_DIR = os.path.join(REPO, "state", "voice")
 # The one external dependency: nest_say.py (Tagalog detect/translate + DeepSeek
 # TTS fallback) still lives in the main OpenClaw workspace scripts dir.
 WS = os.path.expanduser("~/.openclaw/workspace")
-LOG = os.path.join(STATE, "listen.log")
-CHIME_UP = os.path.join(STATE, "chime-up.wav")
-CHIME_DOWN = os.path.join(STATE, "chime-down.wav")
-CHIME_ACK = os.path.join(STATE, "chime-ack.wav")
+LOG = os.path.join(STATE_DIR, "listen.log")
+CHIME_UP = os.path.join(STATE_DIR, "chime-up.wav")
+CHIME_DOWN = os.path.join(STATE_DIR, "chime-down.wav")
+CHIME_ACK = os.path.join(STATE_DIR, "chime-ack.wav")
 CHIME_VER = "v5-ack"     # bump whenever a chime recipe changes
 CHIME_VOLUME = 0.6          # -4.5 dB, Jeremy 2026-12-02: 20% perceived quieter
 CARD = "hw:1,0"
 WAKE_MODEL_NAME = "tiny.en"   # wake check (fast)
 CMD_MODEL_NAME = "base.en"   # command transcription (accurate)
 RATE = 16000
-PIPER = os.path.join(STATE, "piper", "en_US-ryan-medium.onnx")
+PIPER = os.path.join(STATE_DIR, "piper", "en_US-ryan-medium.onnx")
 CHUNK = 4000          # 125 ms of 16k mono s16
 
 # The grammar-restricted recognizer maps ANY speech onto the closest allowed
@@ -171,9 +171,14 @@ FOLLOWUP_PHRASES = (
 
 def log(msg: str) -> None:
     """Append to the log, rotating once it grows past LOG_MAX_BYTES."""
-    os.makedirs(STATE, exist_ok=True)
-    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
-    print(line, flush=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    stamp = time.strftime('%Y-%m-%d %H:%M:%S')
+    line = f"{stamp} {msg}"
+    if _LOG_TO_STDOUT:
+        print(line, flush=True)
+    # In-memory tail for the dev dashboard (2026-12-03): the timestamp is kept
+    # OUT of the message so the UI never renders a double-stamped line.
+    LOG_RING.append((time.time(), msg))
     try:
         if os.path.getsize(LOG) > LOG_MAX_BYTES:
             os.replace(LOG, LOG + ".1")
@@ -181,6 +186,132 @@ def log(msg: str) -> None:
         pass
     with open(LOG, "a") as fh:
         fh.write(line + "\n")
+
+
+def set_console_log(enabled: bool) -> None:
+    """Mute the stdout echo while the dashboard owns the terminal (2026-12-03).
+
+    The file log and the in-memory ring keep working either way; only the
+    console copy is suppressed, otherwise every log line would be painted
+    straight over the curses screen from the loop thread.
+    """
+    global _LOG_TO_STDOUT
+    _LOG_TO_STDOUT = bool(enabled)
+
+
+# --- loop state for the dev dashboard (2026-12-03) ---------------------------
+# One small thread-safe object the loop writes and the dashboard reads. It is
+# always updated, even in headless mode: the cost is a lock and a few floats,
+# and it means `--headless` and the UI can never disagree about what happened.
+LOG_RING_MAX = 400
+LOG_RING: deque[tuple[float, str]] = deque(maxlen=LOG_RING_MAX)
+# True by default: the server path keeps echoing to stdout exactly as before.
+_LOG_TO_STDOUT = True
+
+PHASE_IDLE = "idle"
+PHASE_WAKE = "wake heard"
+PHASE_CAPTURE = "capturing"
+PHASE_THINK = "thinking"
+PHASE_SPEAK = "speaking"
+PHASE_FOLLOWUP = "followup window"
+PHASE_CANCELLED = "cancelled"
+PHASE_STOPPING = "stopping"
+PHASE_ORDER = (PHASE_IDLE, PHASE_WAKE, PHASE_CAPTURE, PHASE_THINK,
+               PHASE_SPEAK, PHASE_FOLLOWUP, PHASE_CANCELLED, PHASE_STOPPING)
+# Meter peak decay per audio chunk, so a loud syllable leaves a visible tail
+# instead of a one-frame flicker.
+LEVEL_DECAY = 0.90
+
+
+class LoopState:
+    """What the loop is doing right now; safe to read from another thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.started = time.time()
+        self.phase = PHASE_IDLE
+        self.phase_at = time.time()
+        self.level = 0.0        # last chunk peak, 0..1
+        self.peak = 0.0         # decaying peak hold, 0..1
+        self.transcript = ""
+        self.reply = ""
+        self.timings: dict[str, float] = {}
+        self.turn = 0
+        self.wakes = 0
+        self.stopping = False
+        self.backend = ""
+        self.device = ""
+        self.agent = AGENT_KEY
+        self.last_error = ""
+
+    def set_phase(self, phase: str) -> None:
+        with self._lock:
+            if phase != self.phase:
+                self.phase = phase
+                self.phase_at = time.time()
+
+    def observe_level(self, level: float) -> None:
+        """One mic chunk goes by: update the meter and decay the peak hold."""
+        with self._lock:
+            self.level = level
+            self.peak = max(level, self.peak * LEVEL_DECAY)
+
+    def reset_meter(self) -> None:
+        with self._lock:
+            self.level = 0.0
+            self.peak = 0.0
+
+    def set_transcript(self, text: str) -> None:
+        with self._lock:
+            self.transcript = text or ""
+
+    def set_reply(self, text: str, timings: dict[str, float] | None = None) -> None:
+        with self._lock:
+            self.reply = text or ""
+            if timings is not None:
+                self.timings = dict(timings)
+            self.turn += 1
+
+    def set_timings(self, timings: dict[str, float] | None) -> None:
+        with self._lock:
+            self.timings = dict(timings or {})
+
+    def count_wake(self) -> None:
+        with self._lock:
+            self.wakes += 1
+
+    def set_backend(self, label: str) -> None:
+        with self._lock:
+            self.backend = label
+
+    def set_error(self, text: str) -> None:
+        with self._lock:
+            self.last_error = text or ""
+
+    def snapshot(self) -> dict:
+        """A plain dict copy (the dashboard never holds the lock while drawing)."""
+        with self._lock:
+            return {
+                "started": self.started,
+                "phase": self.phase,
+                "phase_at": self.phase_at,
+                "level": self.level,
+                "peak": self.peak,
+                "transcript": self.transcript,
+                "reply": self.reply,
+                "timings": dict(self.timings),
+                "turn": self.turn,
+                "wakes": self.wakes,
+                "stopping": self.stopping,
+                "backend": self.backend,
+                "device": self.device,
+                "agent": self.agent,
+                "last_error": self.last_error,
+                "now": time.time(),
+            }
+
+
+STATE = LoopState()
 
 
 # The audio seam (2026-12-03). Every ALSA/sg/avfoundation literal lives in
@@ -195,9 +326,24 @@ def set_backend(backend: pv_backends.AudioBackend) -> pv_backends.AudioBackend:
     return backend
 
 
+_MIC_PROC: subprocess.Popen | None = None
+
+
 def open_mic() -> subprocess.Popen:
     """Start the platform capture process (raw s16le mono 16k on stdout)."""
-    return BACKEND.capture_proc()
+    global _MIC_PROC
+    _MIC_PROC = BACKEND.capture_proc()
+    return _MIC_PROC
+
+
+def terminate_mic() -> None:
+    """Kill the capture process if it is still alive (UI shutdown path)."""
+    proc = _MIC_PROC
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
 
 
 class MicBuffer:
@@ -247,6 +393,9 @@ class MicBuffer:
                 while self.chunks and self.end - self.chunks[0][0] > self.keep:
                     self.chunks.popleft()
                 self.cond.notify_all()
+            # Every mic chunk passes through here, so this is the one place the
+            # dev dashboard's level meter can be fed without extra piping.
+            STATE.observe_level(_level(data))
 
     def mark(self) -> int:
         """Absolute offset of the newest buffered byte (a 'now' cursor)."""
@@ -342,7 +491,7 @@ def ensure_chime(direction: str = "up") -> str:
             except Exception:
                 need = True
     if need:
-        os.makedirs(STATE, exist_ok=True)
+        os.makedirs(STATE_DIR, exist_ok=True)
         if direction == "ack":
             # First note of the ascending chime (1046 Hz) played twice, no pitch
             # change, same 0.70s spacing as the chime's own notes.
@@ -487,7 +636,7 @@ def synthesize(text: str, out_wav: str) -> bool:
     parts = split_sentences(text)
     if len(parts) <= 1:
         return piper_wav(text, out_wav)
-    tmp = os.path.join(STATE, "parts")
+    tmp = os.path.join(STATE_DIR, "parts")
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         os.makedirs(tmp, exist_ok=True)
@@ -526,7 +675,8 @@ def speak(text: str, timing: dict[str, float] | None = None) -> None:
     `timing` (optional) collects the render ("tts", up to the first audio) and
     playback ("play") seconds for the per-turn timing line.
     """
-    os.makedirs(STATE, exist_ok=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    STATE.set_phase(PHASE_SPEAK)
     spoken = text
     sys.path.insert(0, os.path.join(WS, "scripts"))
     t_render = time.perf_counter()
@@ -537,7 +687,7 @@ def speak(text: str, timing: dict[str, float] | None = None) -> None:
             log(f"spoken (translated): {spoken[:120]!r}")
     except Exception as exc:
         log(f"translate skipped: {exc}")
-    wav = os.path.join(STATE, "tts.wav")
+    wav = os.path.join(STATE_DIR, "tts.wav")
     if synthesize(spoken, wav):
         if timing is not None:
             timing["tts"] = time.perf_counter() - t_render
@@ -582,6 +732,7 @@ def ask_with_ack(text: str, timing: dict[str, float] | None = None) -> str:
     for the per-turn timing line.
     """
     box: dict[str, object] = {}
+    STATE.set_phase(PHASE_THINK)
 
     def work() -> None:
         t = time.perf_counter()
@@ -804,6 +955,7 @@ def capture_command(mic: "MicBuffer", start: int, preseed: bytes = b"",
     must not bleed into the far-field mic while audio is still being captured.
     """
     audio = bytearray(preseed)
+    STATE.set_phase(PHASE_FOLLOWUP if followup else PHASE_CAPTURE)
     speech, silence = _scan_levels(preseed)
     peak = _level(preseed) if preseed else 0.0
     cursor = start
@@ -859,6 +1011,7 @@ def capture_command(mic: "MicBuffer", start: int, preseed: bytes = b"",
         text = whisper_text(bytes(audio))
         decode_total += time.perf_counter() - t_dec
     waited = time.time() - started
+    STATE.set_transcript(text)
     db = 20 * math.log10(peak) if peak > 0 else -90.0
     if followup:
         log(f"followup: peak={db:.1f} dBFS speech={speech:.1f}s "
@@ -906,7 +1059,7 @@ def whisper_text(raw: bytes, fast: bool = False) -> str:
 def save_sample(raw: bytes, tag: str) -> None:
     """Keep rejected/accepted wake audio so we can audit the detector later."""
     try:
-        d = os.path.join(STATE, f"{tag}s")
+        d = os.path.join(STATE_DIR, f"{tag}s")
         os.makedirs(d, exist_ok=True)
         files = sorted(os.listdir(d))
         for old in files[:-20]:          # keep the newest 20 only
@@ -1004,7 +1157,8 @@ def notify_unwoken(text: str, speech_seconds: float) -> bool:
     return True
 
 
-def run(seconds: float | None = None, once: bool = False) -> int:
+def run(seconds: float | None = None, once: bool = False,
+        stop_event: threading.Event | None = None) -> int:
     """Wake-word loop: buffered mic -> whisper -> chime -> command -> reply.
 
     Vosk's grammar spotter was dropped: it either forced random speech onto the
@@ -1016,7 +1170,12 @@ def run(seconds: float | None = None, once: bool = False) -> int:
     times, so the chime can play the instant a wake is confirmed without losing
     the words spoken while whisper was still decoding, and each segment is cut
     from absolute offsets so segments can no longer overlap or double-report.
+
+    `stop_event` (2026-12-03) lets the dev dashboard stop the loop from another
+    thread. Default None keeps the server path (Ctrl-C / systemd) identical.
     """
+    STATE.set_backend(BACKEND.describe())
+    STATE.set_phase(PHASE_IDLE)
     for direction in ("up", "down", "ack"):
         ensure_chime(direction)   # render all three up front, not on first use
     # Warm BOTH models: the wake path uses tiny.en and commands use base.en, so
@@ -1042,12 +1201,16 @@ def run(seconds: float | None = None, once: bool = False) -> int:
     seg_voice_at = 0.0      # wall clock of the last above-gate chunk in a segment
     try:
         while True:
+            if stop_event is not None and stop_event.is_set():
+                log("run: stop requested")
+                break
             if seconds and time.time() - t0 > seconds:
                 break
             pairs = mic.next_chunks(cursor)
             if not pairs:
                 if mic.dead:
                     log("run: mic lost, exiting so the unit restarts")
+                    STATE.set_error("mic lost")
                     return 1
                 mic.wait(cursor, 0.05)
                 continue
@@ -1097,6 +1260,9 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                 try:
                     save_sample(segment, "accept")
                     last_wake = time.time()
+                    STATE.count_wake()
+                    STATE.set_transcript(text)
+                    STATE.set_phase(PHASE_WAKE)
                     log(f"WAKE: {text!r}")
                     # Chime first, right after the wake is confirmed. Whatever was
                     # said while whisper decoded is still buffered and becomes the
@@ -1125,7 +1291,9 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                         log(fmt_timing({"close": close_s, "wake": wake_dec,
                                         "chime": chime_s, "cmd": cap.waited,
                                         "cmd_dec": cap.decode}, " (cancelled)"))
+                        STATE.set_phase(PHASE_CANCELLED)
                         log(f"cancel chime played (down, rc={chime('down')})")
+                        STATE.set_phase(PHASE_IDLE)
                         continue
                     turn = command
                     round_no = 0
@@ -1139,9 +1307,11 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                         # the ack has finished before speak() is reached.
                         reply = ask_with_ack(turn, timing)
                         log(f"reply{tag}: {reply[:160]!r}")
+                        STATE.set_reply(reply, timing)
                         if reply:
                             speak(speakable(reply), timing)
                         log(fmt_timing(timing, tag))
+                        STATE.set_timings(timing)
                         listen = needs_followup(reply)
                         log(f"followup needed{tag}: {listen}")
                         if not listen:
@@ -1163,14 +1333,18 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                             timing["fup_chime"] = cue
                         if not turn:
                             log(f"followup{tag}: nothing within {FOLLOWUP_WINDOW:.0f}s")
+                            STATE.set_phase(PHASE_CANCELLED)
                             chime("down")
                             break
                         log(f"followup{tag}: {turn!r}")
                     cursor = mic.mark()
                     seg_start = None
                     preroll = []
+                    STATE.set_phase(PHASE_IDLE)
                 except Exception:
                     log(f"turn failed: {traceback.format_exc(limit=3)}")
+                    STATE.set_error("turn failed")
+                    STATE.set_phase(PHASE_IDLE)
                     cursor = mic.mark()
                     seg_start = None
                     preroll = []
@@ -1182,14 +1356,15 @@ def run(seconds: float | None = None, once: bool = False) -> int:
     finally:
         mic.stop()
         proc.terminate()
+        STATE.set_phase(PHASE_STOPPING)
         log(f"run: stopped (idle peak {20 * math.log10(idle_peak) if idle_peak else -90:.1f} dBFS)")
     return 0
 
 
 def record(seconds: float = 4.0) -> int:
     """Mic sanity check: capture a few seconds and show level + transcript."""
-    os.makedirs(STATE, exist_ok=True)
-    wav = os.path.join(STATE, "cmd.wav")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    wav = os.path.join(STATE_DIR, "cmd.wav")
     want = int(RATE * 2 * seconds)
     proc = open_mic()
     buf = bytearray()
@@ -1272,9 +1447,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "chime":
         return _play_chimes()
-    if args.cmd == "run":
-        return run(args.seconds, args.once)
-    return run(None, False)
+    if args.cmd == "run" or args.headless:
+        return run(getattr(args, "seconds", None), getattr(args, "once", False))
+    return _run_dev_ui()
+
+
+def _run_dev_ui() -> int:
+    """Bare invocation: loop + terminal dashboard (2026-12-03).
+
+    Imported lazily so `--headless` / `run` never import curses or pv_ui: the
+    server path must stay exactly as it was.
+    """
+    import pv_ui
+    return pv_ui.main_ui()
 def _play_chimes() -> int:
     """The `chime` subcommand: regenerate and play both tones."""
     rc = 0

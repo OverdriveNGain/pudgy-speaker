@@ -43,7 +43,8 @@ Installed as a systemd user unit (`~/.config/systemd/user/pudgy-voice.service`),
 
 ```
 make status      # unit state + process count
-make run         # restart the loop
+make run         # restart the loop (server, through systemd)
+make dev         # interactive dev dashboard, in the foreground
 make logs        # tail state/voice/listen.log
 make chime       # regenerate + play both chimes
 make test        # hermetic unit tests
@@ -52,15 +53,41 @@ systemctl --user restart pudgy-voice      # the raw form
 journalctl --user -u pudgy-voice -f       # stdout/stderr (state/voice/run.out too)
 ```
 
+The systemd unit runs `pudgy_voice.py run`, which is the plain (headless) loop
+and behaves exactly as it always has. Everything below is for humans at a
+keyboard.
+
+### Dev mode (2026-12-03)
+
+Bare `pudgy_voice.py` starts the loop on a background thread plus a terminal
+dashboard: state machine, live mic level against `SILENCE_RMS`, transcripts,
+per-turn timing bars, log tail, backend/uptime/turn count. Keys: `q` quit, `l`
+log filter, `d` dump state, `r` reset meter, `?` help.
+
+```
+python3 pudgy_voice.py                      # dashboard (this platform's backend)
+python3 pudgy_voice.py --headless           # plain loop, no UI (= `run`)
+python3 pudgy_voice.py --mock-agent         # canned replies, no gateway
+python3 pudgy_voice.py --backend darwin --device :1
+python3 pudgy_voice.py --device list        # avfoundation / aplay -l table
+```
+
+`--headless` and `run` never import `pv_ui` or curses: the server path is
+unchanged. macOS setup and the laptop workflow: **[docs/DEV.md](docs/DEV.md)**.
+
 Manual foreground run (debugging, Ctrl-C to stop — stop the unit first, two
 loops fight over the mic):
 
 ```
 /usr/bin/python3 -u pudgy_voice.py run
 /usr/bin/python3 pudgy_voice.py run --once --seconds 30
-/usr/bin/python3 pudgy_voice.py record --seconds 4   # mic level + Vosk transcript
+/usr/bin/python3 pudgy_voice.py record --seconds 4   # mic level + transcript
 /usr/bin/python3 pudgy_voice.py say "hello there"    # TTS out only
 ```
+
+Audio plumbing lives in `pv_backends.py` (`LinuxBackend` = `sg audio -c`
+arecord/aplay/ffmpeg on `hw:1,0`; `DarwinBackend` = ffmpeg avfoundation capture
++ afplay). No ALSA literal survives outside that module.
 
 ## Architecture notes
 

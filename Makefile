@@ -2,7 +2,7 @@ REPO := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 PY   := /usr/bin/python3
 UNIT := pudgy-voice.service
 
-.PHONY: run restart status logs chime stop test
+.PHONY: run restart status logs chime stop test dev install
 
 run:            ## restart the loop (through systemd)
 	systemctl --user restart $(UNIT)
@@ -17,6 +17,9 @@ status:         ## unit state + loop process count
 
 logs:           ## follow the loop log
 	tail -f $(REPO)/state/voice/listen.log
+
+dev:            ## interactive dev dashboard (local; stop the unit first)
+	cd $(REPO) && $(PY) pudgy_voice.py
 
 chime:          ## regenerate + play both chimes (ascending, then descending)
 	$(PY) $(REPO)/pudgy_voice.py chime
