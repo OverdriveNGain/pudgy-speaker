@@ -14,11 +14,17 @@ from pudgy.wake import looks_like_wake_name
 UNWOKEN_PHRASES: tuple[str, ...] = (
     "remind me",
     "set a",
-    "create",
-    "schedule",
+    "create a",
+    "schedule a",
     "what time",
     "add a",
-    "cancel",
+    "cancel the",
+    "cancel my",
+    "cancel that",
+    "cancel this",
+)
+_UNWOKEN_RE = re.compile(
+    r"\b(?:remind me|set a|create a|schedule a|add a|cancel (?:the|my|that|this)|what time)\b"
 )
 
 UNWOKEN_BODY: str = (
@@ -79,8 +85,8 @@ class UnwokenNotifier:
             return False
         lower = cleaned.lower()
         words = re.findall(r"[a-z']+", lower)
-        directed = any(looks_like_wake_name(w) for w in words) or any(
-            p in lower for p in UNWOKEN_PHRASES
+        directed = any(looks_like_wake_name(w) for w in words) or (
+            _UNWOKEN_RE.search(lower) is not None
         )
         if not directed:
             return False

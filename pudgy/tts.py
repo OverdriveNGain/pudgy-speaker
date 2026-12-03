@@ -184,6 +184,25 @@ class Speaker:
             self._logger.log(f"synthesize failed ({exc}), single-pass fallback")
             return self.piper_wav(text, out_wav)
 
+    def _speak_darwin_say(
+        self,
+        say_bin: str,
+        spoken: str,
+        timing: dict[str, float] | None,
+    ) -> None:
+        """Dev fallback on macOS using built-in `/usr/bin/say` when Piper is missing."""
+        if timing is not None:
+            timing["tts"] = 0.0
+        t_play = self._perf_clock()
+        try:
+            self._runner([say_bin, spoken], capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError) as exc:
+            self._logger.log(f"speak: macOS say fallback failed: {exc}")
+            return
+        if timing is not None:
+            timing["play"] = self._perf_clock() - t_play
+        self._logger.log("speak: macOS say fallback")
+
     def speak(self, text: str, timing: dict[str, float] | None = None) -> None:
         """Render and play `text`, using Piper first and nest_say as fallback."""
         self._settings.state_dir.mkdir(parents=True, exist_ok=True)
@@ -202,6 +221,11 @@ class Speaker:
             return
 
         if nest_say is None:
+            if self._backend.name == "darwin":
+                say_bin = self._which("say")
+                if say_bin is not None:
+                    self._speak_darwin_say(say_bin, spoken, timing)
+                    return
             self._logger.log("speak: piper failed and nest_say unavailable")
             return
 

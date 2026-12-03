@@ -19,7 +19,7 @@ from pudgy.audio import (
     scan_levels,
 )
 from pudgy.backends import AudioBackend, CaptureProcess
-from pudgy.capture import Capture, capture_command, open_followup_window
+from pudgy.capture import capture_command, open_followup_window
 from pudgy.chime import ChimeManager
 from pudgy.config import Phase, Settings
 from pudgy.logging import VoiceLogger
@@ -84,12 +84,15 @@ class VoiceLoop:
         *,
         initial_command: str,
         initial_timing: dict[str, float],
+        stop_event: threading.Event | None = None,
     ) -> None:
         """Run the initial agent/TTS turn plus any chained follow-up rounds."""
         turn = initial_command
         round_no = 0
         timing = dict(initial_timing)
         while turn:
+            if stop_event is not None and stop_event.is_set():
+                break
             round_no += 1
             tag = "" if round_no == 1 else f" [{round_no}]"
             reply = self.agent.ask_with_ack(turn, timing)
@@ -102,7 +105,7 @@ class VoiceLoop:
             self.state.set_timings(timing)
             listen = needs_followup(reply)
             self.logger.log(f"followup needed{tag}: {listen}")
-            if not listen:
+            if not listen or (stop_event is not None and stop_event.is_set()):
                 break
 
             cap = open_followup_window(
@@ -113,6 +116,7 @@ class VoiceLoop:
                 state=self.state,
                 logger=self.logger,
                 timing=timing,
+                stop_event=stop_event,
                 clock=self._clock,
                 perf_clock=self._perf_clock,
             )
@@ -122,6 +126,8 @@ class VoiceLoop:
             if cue is not None:
                 timing["fup_chime"] = cue
             if not turn:
+                if stop_event is not None and stop_event.is_set():
+                    break
                 self.logger.log(
                     f"followup{tag}: nothing within {self.settings.followup_window:.0f}s"
                 )
@@ -139,6 +145,7 @@ class VoiceLoop:
         seg_end: int,
         close_s: float,
         wake_dec: float,
+        stop_event: threading.Event | None = None,
     ) -> None:
         """Handle one confirmed wake turn and delegate follow-ups to `_run_conversation`."""
         save_sample(
@@ -153,18 +160,30 @@ class VoiceLoop:
         self.state.set_phase(Phase.WAKE)
         self.logger.log(f"WAKE: {text!r}")
 
-        chime_from = mic.mark()
-        t_ch = self._perf_clock()
-        rc = self.chimes.play("up")
-        chime_s = self._perf_clock() - t_ch
-        chime_to = mic.mark()
-        self.logger.log(f"chime played (up, rc={rc}, {int(chime_s * 1000)}ms)")
-
         command = strip_wake(text)
         if len(command.split()) >= 2:
-            self.logger.log(f"command (same breath): {command!r}")
-            cap = Capture(command, 0.0, 0.0, 0.0, False)
+            # Same-breath command: skip the "speak now" chime and re-decode with accurate model.
+            t_dec = self._perf_clock()
+            accurate = self.transcriber.transcribe(segment, fast=False)
+            cmd_dec = self._perf_clock() - t_dec
+            refined = strip_wake(accurate)
+            if len(refined.split()) >= 2:
+                command = refined
+            self.logger.log(f"command (same breath): {command!r} (dec={cmd_dec:.2f}s)")
+            base_timing = {
+                "close": close_s,
+                "wake": wake_dec,
+                "cmd": 0.0,
+                "cmd_dec": cmd_dec,
+            }
         else:
+            chime_from = mic.mark()
+            t_ch = self._perf_clock()
+            rc = self.chimes.play("up")
+            chime_s = self._perf_clock() - t_ch
+            chime_to = mic.mark()
+            self.logger.log(f"chime played (up, rc={rc}, {int(chime_s * 1000)}ms)")
+
             pre = mic.blob(seg_end, chime_from)
             cap = capture_command(
                 mic,
@@ -174,27 +193,35 @@ class VoiceLoop:
                 state=self.state,
                 logger=self.logger,
                 preseed=pre,
+                stop_event=stop_event,
                 clock=self._clock,
                 perf_clock=self._perf_clock,
             )
             command = cap.text
+            base_timing = {
+                "close": close_s,
+                "wake": wake_dec,
+                "chime": chime_s,
+                "cmd": cap.waited,
+                "cmd_dec": cap.decode,
+            }
+            if not command:
+                if stop_event is not None and stop_event.is_set():
+                    self.state.set_phase(Phase.IDLE)
+                    return
+                self.logger.log("command: empty, request cancelled")
+                self.logger.log(fmt_timing(base_timing, " (cancelled)"))
+                self.state.set_phase(Phase.CANCELLED)
+                self.logger.log(f"cancel chime played (down, rc={self.chimes.play('down')})")
+                self.state.set_phase(Phase.IDLE)
+                return
 
-        base_timing = {
-            "close": close_s,
-            "wake": wake_dec,
-            "chime": chime_s,
-            "cmd": cap.waited,
-            "cmd_dec": cap.decode,
-        }
-        if not command:
-            self.logger.log("command: empty, request cancelled")
-            self.logger.log(fmt_timing(base_timing, " (cancelled)"))
-            self.state.set_phase(Phase.CANCELLED)
-            self.logger.log(f"cancel chime played (down, rc={self.chimes.play('down')})")
-            self.state.set_phase(Phase.IDLE)
-            return
-
-        self._run_conversation(mic, initial_command=command, initial_timing=base_timing)
+        self._run_conversation(
+            mic,
+            initial_command=command,
+            initial_timing=base_timing,
+            stop_event=stop_event,
+        )
         self.state.set_phase(Phase.IDLE)
 
     def run(
@@ -237,6 +264,7 @@ class VoiceLoop:
         )
         last_wake: float | None = None
         idle_peak = 0.0
+        completed_turn = False
         t0 = self._clock()
         cursor = mic.mark()
 
@@ -296,18 +324,20 @@ class VoiceLoop:
                             seg_end=seg.end,
                             close_s=seg.close_seconds,
                             wake_dec=wake_dec,
+                            stop_event=stop_event,
                         )
                     except Exception:  # fault isolation: one bad turn never kills the loop
                         self.logger.log(f"turn failed: {traceback.format_exc(limit=3)}")
                         self.state.set_error("turn failed")
                         self.state.set_phase(Phase.IDLE)
                     finally:
+                        completed_turn = True
                         cursor = mic.mark()
                         detector.reset()
                     # Stop consuming pre-turn `pairs` so the next poll starts at post-turn `cursor`.
                     break
 
-                if once:
+                if once and completed_turn:
                     break
         except KeyboardInterrupt:
             pass

@@ -6,7 +6,10 @@ import pytest
 from pudgy.wake import is_wake, looks_like_wake_name, strip_wake
 
 
-@pytest.mark.parametrize("word", ["pudgy", "budgie", "paji", "pajima", "pudguru", "fudgy"])
+@pytest.mark.parametrize(
+    "word",
+    ["pudgy", "budgie", "paji", "pajima", "pudguru", "fudgy", "punchy", "pungi"],
+)
 def test_known_wake_variants(word: str) -> None:
     assert looks_like_wake_name(word)
 
@@ -37,8 +40,11 @@ def test_allow_bare_accepts_name_plus_command() -> None:
     assert is_wake("pudgy, what time is the meeting", allow_bare=True)
 
 
-@pytest.mark.parametrize("transcript", ["Pudgy", "Pudgy?", "pudgy go", ""])
-def test_allow_bare_rejects_name_without_command(transcript: str) -> None:
+@pytest.mark.parametrize(
+    "transcript",
+    ["Pudgy", "Pudgy?", "pudgy go", "", "I'll give Pudgy.", "Look at my budget"],
+)
+def test_allow_bare_rejects_name_without_trailing_command(transcript: str) -> None:
     assert not is_wake(transcript, allow_bare=True)
 
 
@@ -46,9 +52,11 @@ def test_allow_bare_rejects_name_without_command(transcript: str) -> None:
     ("raw", "expected"),
     [
         ("hey pudgy set a timer", "set a timer"),
+        ("So anyway hey pudgy set a timer", "set a timer"),
         ("Okay fudgy, turn it up", "turn it up"),
         ("Okay Pudgy, what time is it", "what time is it"),
         ("Hey budgie are you there", "are you there"),
+        ("I'll give Pudgy.", ""),
         ("set a timer", "set a timer"),
     ],
 )

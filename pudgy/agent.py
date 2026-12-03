@@ -83,6 +83,9 @@ class AgentClient:
             )
         except subprocess.TimeoutExpired:
             return "Sorry, that took too long."
+        except OSError as exc:
+            self._logger.log(f"agent: failed to run {cmd[0]!r}: {exc}")
+            return "Sorry, something went wrong."
 
         out = (res.stdout or "").strip()
         stderr_tail = (res.stderr or "")[-200:]

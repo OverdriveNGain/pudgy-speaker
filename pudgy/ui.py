@@ -199,6 +199,8 @@ def render(
         _fit(" say    " + _clip(state.transcript or "-", width - 9), width),
         _fit(" reply  " + _clip(state.reply or "-", width - 9), width),
     ]
+    if state.last_error:
+        body.append(_fit(" error  " + _clip(state.last_error, width - 9), width))
 
     tail = [_fit(" log" + ("" if show_all else "  [key events]"), width)]
     log_rows_needed = 4

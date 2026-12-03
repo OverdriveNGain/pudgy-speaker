@@ -183,3 +183,31 @@ class TestHelpersAndSegmentDetector:
         threading.Timer(0.05, mic.stop).start()
         mic.wait(0, timeout=2.0)
         assert time.monotonic() - t0 < 0.5
+
+    def test_clean_stop_does_not_log_capture_exited(self, logger: VoiceLogger) -> None:
+        released = threading.Event()
+
+        class _BlockingStdout:
+            def read(self, n: int = -1) -> bytes:
+                released.wait(timeout=1.0)
+                return b""
+
+        class _BlockingProc:
+            returncode: int | None = None
+            stdout = _BlockingStdout()
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def terminate(self) -> None:
+                self.returncode = -15
+                released.set()
+
+        proc = _BlockingProc()
+        mic = MicBuffer(proc, logger=logger).start()
+        time.sleep(0.02)
+        mic.stop()
+        proc.terminate()
+        mic.thread.join(timeout=1.0)
+        assert not mic.dead
+        assert not any("capture process exited" in m for _, m in logger.recent_entries())

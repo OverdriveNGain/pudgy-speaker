@@ -20,9 +20,6 @@ WAKE_VERIFY: tuple[str, ...] = (
     "pujee",
     "pudguru",
     "pudgee",
-    "pud you",
-    "pud u",
-    "put your",
     "puddy",
     "puddi",
     "budge",
@@ -32,6 +29,8 @@ WAKE_VERIFY: tuple[str, ...] = (
     "pudg",
     "pooja",
     "puggy",
+    "punchy",
+    "pungi",
 )
 
 WAKE_PREFIX: tuple[str, ...] = ("hey", "hay", "hi", "okay", "ok", "okey", "yo")
@@ -73,17 +72,10 @@ def is_wake(text: str, allow_bare: bool = False) -> bool:
 
 
 def strip_wake(text: str) -> str:
-    """Drop wake prefix plus the (fuzzy-mangled) wake name from a transcript."""
-    out: list[str] = []
-    dropped_prefix = False
-    dropped_name = False
-    for word in text.split():
+    """Return only the tokens strictly after the wake name (or the whole command if absent)."""
+    words = text.split()
+    for idx, word in enumerate(words):
         clean = re.sub(r"[^a-z']", "", word.lower())
-        if not dropped_prefix and clean in WAKE_PREFIX:
-            dropped_prefix = True
-            continue
-        if not dropped_name and looks_like_wake_name(clean):
-            dropped_name = True
-            continue
-        out.append(word)
-    return " ".join(out).strip(" ,.?!")
+        if looks_like_wake_name(clean):
+            return " ".join(words[idx + 1 :]).strip(" ,.?!")
+    return " ".join(words).strip(" ,.?!")

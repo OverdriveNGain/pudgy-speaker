@@ -1,6 +1,7 @@
 """Tests for command capture endpoint guard and follow-up cue ordering."""
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
 
 from pudgy.audio import AudioSource
@@ -251,6 +252,42 @@ class TestCaptureCommand:
             logger=logger,
         )
         assert cap_dead.text == ""
+
+    def test_preseed_trailing_silence_does_not_prematurely_close_and_stop_event_aborts(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        settings = replace(tmp_settings, cmd_end_silence=0.25, cmd_end_silence_max=0.4, cmd_max=2.0)
+        tone = tone_bytes(0.4)
+        trailing_silence = b"\x00" * 16000  # 0.5s > cmd_end_silence inside preseed
+        tr = FakeTranscriber(["full post-chime command"])
+        # Mic delivers 1 more speech chunk after chime, then silence -> must still wait for it.
+        cap = capture_command(
+            _speech_mic(chunks=1),
+            0,
+            settings=settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+            preseed=tone + trailing_silence,
+        )
+        assert cap.text == "full post-chime command"
+        assert cap.speech > 0.4
+
+        stop = threading.Event()
+        stop.set()
+        aborted = capture_command(
+            _speech_mic(chunks=4),
+            0,
+            settings=settings,
+            transcriber=FakeTranscriber(["should not decode"]),
+            state=state,
+            logger=logger,
+            stop_event=stop,
+        )
+        assert aborted.text == ""
 
 
 class TestFollowupCueOrdering:

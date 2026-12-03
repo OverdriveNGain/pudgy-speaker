@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from pudgy.backends import DarwinBackend
 from pudgy.config import Phase, Settings
 from pudgy.logging import VoiceLogger
 from pudgy.state import LoopState
@@ -221,3 +222,29 @@ class TestSpeakAndFallback:
         )
         speaker.speak("hello")
         assert any("nest_say unavailable" in msg for _, msg in logger.recent_entries())
+
+    def test_darwin_say_fallback_speaks_when_piper_and_nest_say_missing(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        say_calls: list[list[str]] = []
+
+        def fake_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            say_calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        speaker = Speaker(
+            tmp_settings,
+            DarwinBackend(),
+            state,
+            logger,
+            nest_say_loader=lambda: None,
+            runner=fake_runner,
+            which=lambda name: "/usr/bin/say" if name == "say" else None,
+        )
+        timing: dict[str, float] = {}
+        speaker.speak("hello mac", timing)
+        assert say_calls == [["/usr/bin/say", "hello mac"]]
+        assert "play" in timing and timing["tts"] == 0.0

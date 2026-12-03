@@ -1,13 +1,10 @@
 """Audio backends for the Pudgy voice loop (Linux ALSA / macOS AVFoundation)."""
 from __future__ import annotations
 
-import contextlib
-import os
 import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 from abc import ABC, abstractmethod
 from typing import Protocol
 
@@ -205,54 +202,18 @@ class DarwinBackend(AudioBackend):
         volume: float = 1.0,
         raw: bool = True,
     ) -> list[str]:
-        """argv for one playback; gain (chimes) is applied by ffmpeg first."""
-        return ["afplay", path]
+        """argv for one playback; `afplay -v` handles volume scaling natively."""
+        if volume == 1.0:
+            return ["afplay", path]
+        return ["afplay", "-v", f"{volume:g}", path]
 
     def play(self, path: str, volume: float = 1.0, raw: bool = True) -> int:
-        if volume == 1.0:
-            return subprocess.run(
-                self.play_argv(path, volume, raw),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=120,
-            ).returncode
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
-            tmp = tf.name
-        try:
-            gain = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    path,
-                    "-af",
-                    f"volume={volume}",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "2",
-                    "-c:a",
-                    "pcm_s16le",
-                    "-y",
-                    tmp,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=120,
-            )
-            if gain.returncode != 0 or not os.path.exists(tmp):
-                return gain.returncode or 1
-            return subprocess.run(
-                ["afplay", tmp],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=120,
-            ).returncode
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
+        return subprocess.run(
+            self.play_argv(path, volume, raw),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+        ).returncode
 
     def list_devices(self) -> list[str]:
         """avfoundation prints its device table on stderr, then fails on ''."""

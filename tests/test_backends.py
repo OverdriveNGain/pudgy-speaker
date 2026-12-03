@@ -112,6 +112,7 @@ class TestDarwinBackend:
             "-",
         ]
         assert b.play_argv("/tmp/x.wav", 1.0, True) == ["afplay", "/tmp/x.wav"]
+        assert b.play_argv("/tmp/x.wav", 0.6, False) == ["afplay", "-v", "0.6", "/tmp/x.wav"]
         assert "sg" not in b.capture_argv()
         assert ":1" in b.describe()
 
@@ -129,7 +130,7 @@ class TestDarwinBackend:
         assert isinstance(seen["kwargs"], dict)
         assert seen["kwargs"]["stdin"] is subprocess.DEVNULL
 
-    def test_play_direct_and_gain_pass(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_play_uses_native_afplay_volume_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls: list[list[str]] = []
 
         class Res:
@@ -146,8 +147,7 @@ class TestDarwinBackend:
 
         calls.clear()
         assert b.play("/tmp/a.wav", volume=0.6) == 0
-        assert calls[0][0] == "ffmpeg"
-        assert calls[1][0] == "afplay"
+        assert calls == [["afplay", "-v", "0.6", "/tmp/a.wav"]]
 
 
 class TestBackendChecks:

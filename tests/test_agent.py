@@ -92,6 +92,19 @@ class TestAgentClientAsk:
         client = AgentClient(tmp_settings, FakeChimePlayer(), state, logger, runner=timeout_run)
         assert client.ask("slow") == "Sorry, that took too long."
 
+    def test_oserror_returns_friendly_message_and_logs(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        def missing_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+        client = AgentClient(tmp_settings, FakeChimePlayer(), state, logger, runner=missing_run)
+        assert client.ask("hello") == "Sorry, something went wrong."
+        assert any("failed to run" in m for _, m in logger.recent_entries())
+
     @pytest.mark.parametrize(
         ("rc", "stdout"),
         [

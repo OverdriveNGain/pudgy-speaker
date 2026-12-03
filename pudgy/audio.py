@@ -195,9 +195,13 @@ class MicBuffer:
         self.chunks: deque[tuple[int, bytes]] = deque()
         self.end = 0  # absolute offset one past the newest byte
         self.cond = threading.Condition()
-        self.stopped = False
+        self._stop_event = threading.Event()
         self.dead = False  # True once capture process exits (mic gone)
         self.thread = threading.Thread(target=self._run, daemon=True)
+
+    @property
+    def stopped(self) -> bool:
+        return self._stop_event.is_set()
 
     def start(self) -> MicBuffer:
         self.thread.start()
@@ -227,8 +231,10 @@ class MicBuffer:
             self._log("mic: capture process has no stdout")
             return
         pending = bytearray()
-        while not self.stopped:
+        while not self._stop_event.is_set():
             data = stdout.read(self._chunk_bytes - len(pending))
+            if self._stop_event.is_set():
+                return
             if not data:
                 if pending:
                     self._push(bytes(pending))
@@ -237,7 +243,7 @@ class MicBuffer:
                     self.dead = True
                     with self.cond:
                         self.cond.notify_all()
-                    self._log(f"mic: arecord exited (rc={self.proc.returncode})")
+                    self._log(f"mic: capture process exited (rc={self.proc.returncode})")
                     return
                 time.sleep(0.05)
                 continue
@@ -283,12 +289,12 @@ class MicBuffer:
     def wait(self, cursor: int, timeout: float = 0.25) -> None:
         """Block briefly until audio newer than cursor arrives or buffer stops."""
         with self.cond:
-            if not self.stopped and not self.dead and self.end <= cursor:
+            if not self._stop_event.is_set() and not self.dead and self.end <= cursor:
                 self.cond.wait(timeout)
 
     def stop(self) -> None:
         with self.cond:
-            self.stopped = True
+            self._stop_event.set()
             self.cond.notify_all()
 
 

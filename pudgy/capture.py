@@ -1,6 +1,7 @@
 """Command capture state machine with endpoint completeness guard and follow-up cue."""
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -76,18 +77,21 @@ def capture_command(
     logger: VoiceLogger,
     preseed: bytes = b"",
     followup: bool = False,
+    stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.time,
     perf_clock: Callable[[], float] = time.perf_counter,
 ) -> Capture:
     """Collect audio from absolute offset `start` until speech ends, then transcribe."""
     audio = bytearray(preseed)
     state.set_phase(Phase.FOLLOWUP if followup else Phase.CAPTURE)
-    speech, silence = scan_levels(
+    speech, _ = scan_levels(
         preseed,
         chunk_bytes=settings.chunk_bytes,
         rate=settings.rate,
         silence_rms=settings.silence_rms,
     )
+    # Reset trailing silence so a slow wake decode never instantly closes post-chime capture.
+    silence = 0.0
     peak = pcm_peak_level(preseed) if preseed else 0.0
     cursor = start
     started = clock()
@@ -100,6 +104,8 @@ def capture_command(
     bps = settings.bytes_per_second
 
     while True:
+        if stop_event is not None and stop_event.is_set():
+            break
         pairs = mic.next_chunks(cursor)
         if not pairs:
             if mic.dead:
@@ -184,6 +190,7 @@ def open_followup_window(
     state: LoopState,
     logger: VoiceLogger,
     timing: dict[str, float] | None = None,
+    stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.time,
     perf_clock: Callable[[], float] = time.perf_counter,
 ) -> Capture:
@@ -204,6 +211,7 @@ def open_followup_window(
         state=state,
         logger=logger,
         followup=True,
+        stop_event=stop_event,
         clock=clock,
         perf_clock=perf_clock,
     )

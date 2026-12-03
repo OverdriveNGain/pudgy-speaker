@@ -30,6 +30,7 @@ def _snapshot(
     wakes: int = 0,
     transcript: str = "",
     reply: str = "",
+    last_error: str = "",
     timings: dict[str, float] | None = None,
 ) -> LoopSnapshot:
     now = time.time()
@@ -48,7 +49,7 @@ def _snapshot(
         backend="linux ALSA hw:1,0 (sg audio)",
         device="",
         agent="agent:main:voice",
-        last_error="",
+        last_error=last_error,
         now=now,
     )
 
@@ -104,12 +105,14 @@ class TestRender:
         lines = pv_ui.render(_snapshot(timings={"cmd": 1.0}, reply="y" * 400), [], 10, 1)
         assert len(lines) >= 10
         clipped = pv_ui.render(
-            _snapshot(transcript="hey pudgy what time", reply="y" * 400),
+            _snapshot(transcript="hey pudgy what time", reply="y" * 400, last_error="mic lost"),
             [],
             80,
             30,
         )
+        assert len(clipped) == 30
         assert all(len(line) == 80 for line in clipped)
+        assert "error  mic lost" in "\n".join(clipped)
 
 
 class TestController:

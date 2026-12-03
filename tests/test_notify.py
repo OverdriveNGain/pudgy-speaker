@@ -54,8 +54,28 @@ class TestUnwokenNotifier:
         assert not notifier.notify("Pudgy remind me", 1.0)
         assert not notifier.notify("Thank you very much.", 4.0)
         assert not notifier.notify("The next hearing is on January 25th.", 4.0)
+        assert not notifier.notify("That creative idea was rescheduled and cancelled.", 4.0)
+        assert not notifier.notify("We can reset a password later.", 4.0)
         assert not notifier.notify("", 4.0)
         assert sent == []
+
+    def test_action_phrase_word_boundaries_fire_on_real_commands(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+    ) -> None:
+        sent: list[str] = []
+        now = [100.0]
+        notifier = UnwokenNotifier(
+            tmp_settings,
+            logger,
+            sender=_sender(sent),
+            clock=lambda: now[0],
+        )
+        assert notifier.notify("create a reminder for tomorrow", 3.0)
+        now[0] += tmp_settings.notify_rate + 1.0
+        assert notifier.notify("cancel the morning alarm", 3.0)
+        assert len(sent) == 2
 
     def test_rate_limit_and_duplicate_suppression_with_injected_clock(
         self,

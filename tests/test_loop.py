@@ -164,18 +164,48 @@ class TestVoiceLoopRun:
             logger,
             state,
             raw_audio=_speech_then_silence(),
-            transcripts=["Hey Pudgy, what time is it"],
+            transcripts=[
+                "Hey Pudgy, what time is it",
+                "Hey Pudgy, what time is it accurately",
+            ],
             agent_replies=["It is noon."],
         )
         rc = loop.run(seconds=0.35)
         assert rc == 0
         assert transcriber.warmed
+        # Same-breath runs wake decode (fast=True) then accurate command decode (fast=False).
+        assert len(transcriber.calls) == 2
+        assert transcriber.calls[0][1] is True
+        assert transcriber.calls[1][1] is False
         assert spoken == ["It is noon."]
+        # Same-breath skips wake chime_up and goes straight to ack chime.
+        assert [p for p, _, _ in backend.play_calls] == [str(settings.chime_ack_path)]
         assert state.snapshot().turn == 1
         assert state.snapshot().wakes == 1
         assert state.snapshot().stopping is True
         assert state.snapshot().device == backend.device_name
         assert state.snapshot().phase == Phase.STOPPING
+
+    def test_once_flag_waits_for_one_completed_turn_through_initial_silence(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        settings = replace(tmp_settings, seg_end_silence=0.25)
+        leading_silence = b"\x00" * int(16000 * 2 * 0.25)
+        loop, _, _, spoken = _make_loop(
+            settings,
+            logger,
+            state,
+            raw_audio=leading_silence + _speech_then_silence(),
+            transcripts=["Hey Pudgy, run once", "Hey Pudgy, run once"],
+            agent_replies=["Once done."],
+        )
+        rc = loop.run(once=True, seconds=2.0)
+        assert rc == 0
+        assert spoken == ["Once done."]
+        assert state.snapshot().turn == 1
 
     def test_extra_speech_behind_wake_in_same_batch_does_not_retrigger_after_turn(
         self,
@@ -190,7 +220,11 @@ class TestVoiceLoopRun:
             logger,
             state,
             raw_audio=batch,
-            transcripts=["Hey Pudgy, what time is it", "Hey Pudgy, second turn"],
+            transcripts=[
+                "Hey Pudgy, what time is it",
+                "Hey Pudgy, what time is it",
+                "Hey Pudgy, second turn",
+            ],
             agent_replies=["It is noon."],
         )
         # First batch delivers two segments; breaking after the turn skips stale second segment.
@@ -198,7 +232,8 @@ class TestVoiceLoopRun:
         assert rc == 0
         assert spoken == ["It is noon."]
         assert state.snapshot().wakes == 1
-        assert len(transcriber.calls) == 1
+        # 2 calls = wake (fast=True) + same-breath re-decode (fast=False); second segment skipped.
+        assert len(transcriber.calls) == 2
 
     def test_markdown_only_reply_skips_tts(
         self,
@@ -257,15 +292,15 @@ class TestVoiceLoopRun:
             logger,
             state,
             raw_audio=_speech_then_silence(),
-            transcripts=["Hey Pudgy, set a reminder"],
+            transcripts=["Hey Pudgy, set a reminder", "Hey Pudgy, set a reminder"],
             agent_replies=["What time should I set it for?"],
         )
         rc = loop.run(seconds=0.40)
         assert rc == 0
         assert spoken == ["What time should I set it for?"]
         played_paths = [p for p, _, _ in backend.play_calls]
-        # up (wake), ack (agent), up (followup cue), down (empty followup close)
-        assert played_paths.count(str(settings.chime_up_path)) == 2
+        # ack (agent), up (followup cue), down (empty followup close)
+        assert played_paths.count(str(settings.chime_up_path)) == 1
         assert played_paths[-1] == str(settings.chime_down_path)
 
     def test_unwoken_speech_triggers_notifier(

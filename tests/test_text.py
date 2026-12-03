@@ -92,6 +92,14 @@ def test_split_sentences() -> None:
         "Any more?",
         "Yes!",
     ]
+    assert split_sentences("Reminder for Dr. Smith at 1:30 p.m. tomorrow. Done.") == [
+        "Reminder for Dr. Smith at 1:30 p.m. tomorrow.",
+        "Done.",
+    ]
+    assert split_sentences("Meeting at 1:30 p.m. Bring laptop.") == [
+        "Meeting at 1:30 p.m.",
+        "Bring laptop.",
+    ]
     assert split_sentences("Just one line") == ["Just one line"]
     assert split_sentences("   ") == []
     assert split_sentences(None) == []
@@ -101,6 +109,9 @@ class TestSpeakable:
     def test_strips_code_blocks_urls_and_markdown(self) -> None:
         raw = "# Title\n- **Bold** `code` and *italic* at https://example.com/a\n```py\nx=1\n```"
         assert speakable(raw) == "Title Bold code and italic at link"
+
+    def test_preserves_negative_numbers_while_stripping_bullets(self) -> None:
+        assert speakable("-5 degrees\n- bullet") == "-5 degrees bullet"
 
     def test_truncates_on_word_boundary(self) -> None:
         text = "hello world " * 10
