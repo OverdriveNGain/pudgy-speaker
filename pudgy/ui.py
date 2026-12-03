@@ -1,0 +1,419 @@
+"""Interactive dev dashboard for the Pudgy voice loop (2026-12-03)."""
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import select
+import shutil
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import Protocol
+
+from pudgy.audio import amplitude_to_dbfs
+from pudgy.config import TIMING_ORDER, Phase, Settings
+from pudgy.logging import VoiceLogger
+from pudgy.state import LoopSnapshot, LoopState
+
+LEVEL_FLOOR_DB: float = -60.0  # left edge of the meter
+METER_WIDTH: int = 46  # characters of the input bar
+HELP_LINES: tuple[str, ...] = (
+    "PUDGY DEV - keys",
+    "",
+    "  q  quit (stops the loop, releases the mic, restores the terminal)",
+    "  l  toggle log filter: everything <-> key events only",
+    "  d  dump the full state dict to listen.log",
+    "  r  reset the level meter and the peak hold",
+    "  ?  toggle this help",
+    "",
+    "  bare run = this dashboard; --headless = the server's plain loop",
+    "  --mock-agent answers without the OpenClaw gateway",
+    "  --backend linux|darwin, --device :default (macOS) / list",
+)
+KEY_LOG_PREFIXES: tuple[str, ...] = (
+    "WAKE",
+    "command",
+    "reply",
+    "timing",
+    "followup",
+    "notify",
+    "mic:",
+    "run:",
+    "agent",
+    "chime",
+    "turn failed",
+    "synthesize",
+    "whisper",
+)
+
+
+class UiLoopProto(Protocol):
+    """Minimal loop interface required by the interactive dev dashboard."""
+
+    settings: Settings
+    state: LoopState
+    logger: VoiceLogger
+
+    def run(
+        self,
+        *,
+        seconds: float | None = None,
+        once: bool = False,
+        stop_event: threading.Event | None = None,
+    ) -> int: ...
+
+    def terminate_mic(self) -> None: ...
+
+
+class _CursesScreen(Protocol):
+    def nodelay(self, flag: bool, /) -> None: ...
+    def getmaxyx(self) -> tuple[int, int]: ...
+    def erase(self) -> None: ...
+    def addnstr(self, y: int, x: int, str_: str, n: int, /) -> None: ...
+    def refresh(self) -> None: ...
+    def getch(self) -> int: ...
+    def clear(self) -> None: ...
+
+
+def _db(level: float) -> float:
+    """Amplitude (`0..1`) to dBFS, floored so an idle mic reads `-60` not `-inf`."""
+    return amplitude_to_dbfs(level, floor_db=LEVEL_FLOOR_DB)
+
+
+def _clip(text: str, width: int) -> str:
+    """Single-line, width-bounded text (ellipsis, no control characters)."""
+    cleaned = " ".join((text or "").split())
+    if width <= 0:
+        return ""
+    if len(cleaned) <= width:
+        return cleaned
+    if width <= 1:
+        return cleaned[:width]
+    return cleaned[: width - 1] + "…"
+
+
+def _fit(text: str, width: int) -> str:
+    """Hard-clip and pad to exactly the terminal width (no wrapping in curses)."""
+    if len(text) > width:
+        text = text[:width]
+    return text.ljust(width)[:width]
+
+
+def _level_bar(
+    level: float,
+    *,
+    silence_rms: float = 0.012,
+    width: int = METER_WIDTH,
+) -> str:
+    """Meter bar with the `silence_rms` gate marked, so gain problems are obvious."""
+    db = _db(level)
+    frac = (db - LEVEL_FLOOR_DB) / (0.0 - LEVEL_FLOOR_DB)
+    pos = int(round(max(0.0, min(1.0, frac)) * (width - 1)))
+    thr = (20.0 * math.log10(silence_rms) - LEVEL_FLOOR_DB) / (0.0 - LEVEL_FLOOR_DB)
+    thr_pos = int(round(max(0.0, min(1.0, thr)) * (width - 1)))
+    chars = ["#"] * pos + ["."] * (width - pos)
+    if 0 <= thr_pos < width:
+        chars[thr_pos] = "|"
+    return "".join(chars)
+
+
+def _timing_lines(timings: Mapping[str, float], width: int) -> list[str]:
+    """Labelled bars for one turn, in the canonical `TIMING_ORDER`."""
+    if not timings:
+        return []
+    keys = [k for k in TIMING_ORDER if k in timings]
+    keys += sorted(k for k in timings if k not in TIMING_ORDER)
+    top = max(max(timings[k] for k in keys), 0.01)
+    scale = 18
+    out: list[str] = []
+    for k in keys:
+        secs = float(timings[k])
+        n = max(1, int(round(secs / top * scale)))
+        out.append(_fit(f"       {k:<10} {secs:6.2f}s  " + "#" * n, width))
+    return out
+
+
+def format_log_lines(
+    entries: Sequence[tuple[float, str]],
+    show_all: bool = True,
+) -> list[str]:
+    """Ring-buffer rows -> `'HH:MM:SS message'` (the only timestamp in the UI)."""
+    out: list[str] = []
+    for ts, msg in entries:
+        if not show_all and not msg.startswith(KEY_LOG_PREFIXES):
+            continue
+        out.append(time.strftime("%H:%M:%S", time.localtime(ts)) + " " + msg)
+    return out
+
+
+def _uptime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def render(
+    state: LoopSnapshot,
+    log_lines: Sequence[str],
+    width: int = 100,
+    height: int = 30,
+    *,
+    show_all: bool = True,
+    help_on: bool = False,
+    silence_rms: float = 0.012,
+    wake_model_name: str = "tiny.en",
+) -> list[str]:
+    """Pure dashboard layout: N lines, each exactly `width` characters."""
+    width = max(40, int(width))
+    height = max(10, int(height))
+    now = state.now
+    phase = state.phase.value
+    dwell = now - state.phase_at
+    backend = state.backend or "?"
+    uptime = _uptime(now - state.started)
+
+    left = f" PUDGY DEV  |  {phase}  ({dwell:.1f}s)"
+    right = f"turns {state.turn}  wakes {state.wakes}  up {uptime} "
+    head = _fit(left + " " * max(1, width - len(left) - len(right)) + right, width)
+
+    body = [
+        head,
+        "-" * width,
+        _fit(
+            " input  "
+            + _level_bar(state.level, silence_rms=silence_rms)
+            + f" {_db(state.level):6.1f} dBFS"
+            + f"   gate {20 * math.log10(silence_rms):5.1f}",
+            width,
+        ),
+        _fit(
+            f" peak   {_db(state.peak):6.1f} dBFS"
+            f"   agent {state.agent or '?'}"
+            f"   {backend}",
+            width,
+        ),
+        _fit(" say    " + _clip(state.transcript or "-", width - 9), width),
+        _fit(" reply  " + _clip(state.reply or "-", width - 9), width),
+    ]
+
+    tail = [_fit(" log" + ("" if show_all else "  [key events]"), width)]
+    log_rows_needed = 4
+    timing = _timing_lines(state.timings, width)
+    room = height - len(body) - 1 - 1 - log_rows_needed
+    timing = timing[: max(0, room)]
+    log_rows = max(0, height - len(body) - 1 - len(timing) - 1)
+
+    footer = _fit(
+        f" backend {backend}"
+        f"  |  wake {wake_model_name}"
+        "  |  q quit  l log filter  d dump  r reset meter  ? help",
+        width,
+    )
+
+    if help_on:
+        middle = [_fit(" " + ln, width) for ln in HELP_LINES]
+    else:
+        lines = [_fit(ln, width) for ln in list(log_lines)[-log_rows:]] if log_rows else []
+        middle = timing + [" " * width] + lines
+
+    out = body + tail + middle + [footer]
+    if len(out) < height:
+        out = out[:-1] + [" " * width] * (height - len(out)) + out[-1:]
+    return out[:height]
+
+
+def dump_state(state: LoopSnapshot) -> str:
+    """One-line JSON of the full state snapshot for the `d` key."""
+    try:
+        return json.dumps(state.to_dict(), sort_keys=True, default=str)
+    except Exception as exc:  # never let a debug key kill the UI
+        return f"state dump failed: {exc}"
+
+
+class Controller:
+    """Key handling + view flags, shared by the curses and ANSI loops."""
+
+    def __init__(
+        self,
+        state: LoopState,
+        logger: VoiceLogger,
+        settings: Settings,
+    ) -> None:
+        self._state = state
+        self._logger = logger
+        self._settings = settings
+        self.show_all: bool = True
+        self.help_on: bool = False
+        self.quit: bool = False
+
+    def handle(self, key: str) -> None:
+        if key == "q":
+            self.quit = True
+        elif key == "l":
+            self.show_all = not self.show_all
+        elif key == "?":
+            self.help_on = not self.help_on
+        elif key == "r":
+            self._state.reset_meter()
+        elif key == "d":
+            self._logger.log("dev ui: state dump " + dump_state(self._state.snapshot()))
+
+    def frame(self, width: int, height: int) -> list[str]:
+        snap = self._state.snapshot()
+        lines = format_log_lines(self._logger.recent_entries(), self.show_all)
+        return render(
+            snap,
+            lines,
+            width,
+            height,
+            show_all=self.show_all,
+            help_on=self.help_on,
+            silence_rms=self._settings.silence_rms,
+            wake_model_name=self._settings.wake_model_name,
+        )
+
+
+def _curses_loop(stdscr: _CursesScreen, ctl: Controller) -> int:
+    import curses
+
+    curses.curs_set(0)
+    stdscr.nodelay(True)
+    while not ctl.quit:
+        h_raw, w_raw = stdscr.getmaxyx()
+        h, w = max(10, h_raw), max(40, w_raw)
+        stdscr.erase()
+        for i, line in enumerate(ctl.frame(w, h)[:h]):
+            with contextlib.suppress(curses.error):
+                stdscr.addnstr(i, 0, line, w - 1)  # bottom-right cell: harmless, keep drawing
+        stdscr.refresh()
+        ch = stdscr.getch()
+        if ch in (ord("q"), 27, 3):  # q / Esc / Ctrl-C
+            ctl.quit = True
+        elif ch == 12:  # Ctrl-L: full repaint
+            stdscr.clear()
+        elif ch in (ord("l"), ord("d"), ord("r"), ord("?")):
+            ctl.handle(chr(ch))
+        time.sleep(0.1)
+    return 0
+
+
+def _read_key(timeout: float) -> str:
+    """Non-blocking single key from stdin (ANSI fallback)."""
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    except Exception:
+        time.sleep(timeout)
+        return ""
+    if not ready:
+        return ""
+    try:
+        return sys.stdin.read(1)
+    except Exception:
+        return ""
+
+
+def _ansi_loop(ctl: Controller) -> int:
+    out = sys.stdout
+    out.write("\x1b[?1049h\x1b[?25l")
+    out.flush()
+    try:
+        while not ctl.quit:
+            size = shutil.get_terminal_size((100, 30))
+            frame = ctl.frame(max(40, size.columns), max(10, size.lines))
+            out.write("\x1b[H" + "\n".join(frame))
+            out.flush()
+            key = _read_key(0.1)
+            if key in ("q", "\x1b", "\x03"):
+                ctl.quit = True
+            elif key in ("l", "d", "r", "?"):
+                ctl.handle(key)
+    finally:
+        out.write("\x1b[?25h\x1b[?1049l")
+        out.flush()
+    return 0
+
+
+def _ui_loop(ctl: Controller, logger: VoiceLogger) -> int:
+    """Curses when the terminal supports it, else the ANSI repaint loop."""
+    term = os.environ.get("TERM", "")
+    try:
+        if sys.stdout.isatty() and term and term != "dumb":
+            import curses
+
+            return curses.wrapper(lambda stdscr: _curses_loop(stdscr, ctl))
+    except Exception as exc:
+        logger.log(f"dev ui: curses unavailable ({exc}), ANSI fallback")
+    return _ansi_loop(ctl)
+
+
+@contextlib.contextmanager
+def _mute_stderr() -> Iterator[None]:
+    """Silence C-level stderr (fd 2) while the dashboard owns the terminal."""
+    with contextlib.suppress(Exception):
+        sys.stderr.flush()
+    saved: int | None = None
+    devnull: int | None = None
+    try:
+        saved = os.dup(2)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 2)
+    except OSError:
+        if devnull is not None:
+            os.close(devnull)
+        if saved is not None:
+            os.close(saved)
+        yield
+        return
+    try:
+        yield
+    finally:
+        with contextlib.suppress(Exception):
+            sys.stderr.flush()
+        try:
+            os.dup2(saved, 2)
+        finally:
+            os.close(saved)
+            os.close(devnull)
+
+
+def main_ui(
+    loop: UiLoopProto,
+    *,
+    seconds: float | None = None,
+    once: bool = False,
+    ui_runner: Callable[[Controller, VoiceLogger], int] | None = None,
+) -> int:
+    """Run the voice loop on a background thread and the dev dashboard in the foreground."""
+    stop = threading.Event()
+    ctl = Controller(loop.state, loop.logger, loop.settings)
+    runner = ui_runner or _ui_loop
+
+    def target() -> None:
+        try:
+            loop.run(seconds=seconds, once=once, stop_event=stop)
+        except Exception as exc:
+            loop.state.set_error(f"loop crashed: {exc!r}")
+            loop.logger.log(f"dev ui: loop crashed: {exc!r}")
+
+    th = threading.Thread(target=target, daemon=True, name="voice-loop")
+    loop.logger.set_console(False)
+    with _mute_stderr():
+        th.start()
+        try:
+            runner(ctl, loop.logger)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            loop.state.set_stopping(True)
+            loop.state.set_phase(Phase.STOPPING)
+            th.join(timeout=6)
+            loop.terminate_mic()
+            th.join(timeout=2)
+            loop.logger.set_console(True)
+    loop.logger.log("dev ui: closed (mic released)")
+    return 0

@@ -1,0 +1,186 @@
+"""Tests for Linux ALSA and macOS AVFoundation audio backends."""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import wave
+from pathlib import Path
+
+import pytest
+
+from pudgy.backends import (
+    DEFAULT_DARWIN_DEVICE,
+    BackendError,
+    DarwinBackend,
+    LinuxBackend,
+    _wav_is_48k_stereo,
+    get_backend,
+)
+from tests.conftest import FakeProc, FakeStdout
+
+
+class TestBackendSelection:
+    def test_explicit_linux_and_darwin(self) -> None:
+        linux = get_backend("linux")
+        assert isinstance(linux, LinuxBackend)
+        assert linux.name == "linux"
+
+        darwin = get_backend("darwin")
+        assert isinstance(darwin, DarwinBackend)
+        assert darwin.name == "darwin"
+        assert darwin.device == DEFAULT_DARWIN_DEVICE
+
+    def test_darwin_device_override_and_empty_fallback(self) -> None:
+        b1 = get_backend("darwin", ":2")
+        assert isinstance(b1, DarwinBackend) and b1.device == ":2"
+        b2 = get_backend("darwin", "")
+        assert isinstance(b2, DarwinBackend) and b2.device == ":default"
+
+    def test_auto_follows_platform(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        assert isinstance(get_backend(None), DarwinBackend)
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert isinstance(get_backend(None), LinuxBackend)
+
+    def test_unknown_backend_raises(self) -> None:
+        with pytest.raises(BackendError):
+            get_backend("windows")
+
+
+class TestLinuxArgvPinned:
+    def test_capture_argv(self) -> None:
+        b = LinuxBackend()
+        assert b.capture_argv() == [
+            "sg",
+            "audio",
+            "-c",
+            "arecord -D hw:1,0 -f S16_LE -r 16000 -c 1 -q -t raw",
+        ]
+
+    def test_play_argv_aplay_for_48k_stereo_wav(self, tmp_path: Path) -> None:
+        wav = tmp_path / "x.wav"
+        with wave.open(str(wav), "wb") as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(48000)
+            w.writeframes(b"\x00\x00\x00\x00" * 10)
+        b = LinuxBackend()
+        assert b.play_argv(str(wav), 0.6, True) == [
+            "sg",
+            "audio",
+            "-c",
+            f"aplay -q -D hw:1,0 {wav}",
+        ]
+
+    def test_play_argv_ffmpeg_for_chime(self) -> None:
+        b = LinuxBackend()
+        assert b.play_argv("/tmp/x.wav", 0.6, False) == [
+            "sg",
+            "audio",
+            "-c",
+            "ffmpeg -hide_banner -loglevel error -i /tmp/x.wav "
+            "-af volume=0.6,apad=pad_dur=0.25 -f alsa -ar 48000 -ac 2 hw:1,0",
+        ]
+
+    def test_shell_quotes_paths_with_spaces(self) -> None:
+        b = LinuxBackend("hw:3,0")
+        argv = b.play_argv("/tmp/my note.wav", 1.0, False)
+        assert "'/tmp/my note.wav'" in argv[-1]
+        assert "hw:3,0" in b.capture_argv()[-1]
+        assert "hw:1,0" in LinuxBackend().describe()
+
+
+class TestDarwinBackend:
+    def test_argv_and_no_sg(self) -> None:
+        b = DarwinBackend(":1")
+        assert b.capture_argv() == [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "avfoundation",
+            "-i",
+            ":1",
+            "-f",
+            "s16le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-",
+        ]
+        assert b.play_argv("/tmp/x.wav", 1.0, True) == ["afplay", "/tmp/x.wav"]
+        assert "sg" not in b.capture_argv()
+        assert ":1" in b.describe()
+
+    def test_capture_proc_detaches_stdin(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: dict[str, object] = {}
+        fake_proc = FakeProc(FakeStdout(b""))
+
+        def fake_popen(argv: list[str], **kwargs: object) -> FakeProc:
+            seen["argv"] = argv
+            seen["kwargs"] = kwargs
+            return fake_proc
+
+        monkeypatch.setattr(subprocess, "Popen", fake_popen)
+        assert DarwinBackend(":1").capture_proc() is fake_proc
+        assert isinstance(seen["kwargs"], dict)
+        assert seen["kwargs"]["stdin"] is subprocess.DEVNULL
+
+    def test_play_direct_and_gain_pass(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[list[str]] = []
+
+        class Res:
+            returncode = 0
+
+        def fake_run(argv: list[str], **kwargs: object) -> Res:
+            calls.append(argv)
+            return Res()
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        b = DarwinBackend(":1")
+        assert b.play("/tmp/a.wav", volume=1.0) == 0
+        assert calls[-1] == ["afplay", "/tmp/a.wav"]
+
+        calls.clear()
+        assert b.play("/tmp/a.wav", volume=0.6) == 0
+        assert calls[0][0] == "ffmpeg"
+        assert calls[1][0] == "afplay"
+
+
+class TestBackendChecks:
+    def test_linux_check_raises_when_sg_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(shutil, "which", lambda name: None)
+        with pytest.raises(BackendError, match="sg missing"):
+            LinuxBackend().check()
+
+    def test_darwin_check_hints_brew(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(shutil, "which", lambda name: None)
+        with pytest.raises(BackendError, match="brew install ffmpeg"):
+            DarwinBackend().check()
+
+    def test_darwin_check_passes_with_ffmpeg(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(shutil, "which", lambda name: f"/opt/homebrew/bin/{name}")
+        DarwinBackend().check()
+
+
+def test_wav_is_48k_stereo_probe(tmp_path: Path) -> None:
+    good = tmp_path / "good.wav"
+    with wave.open(str(good), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(48000)
+        w.writeframes(b"\x00\x00\x00\x00")
+    assert _wav_is_48k_stereo(str(good))
+
+    mono = tmp_path / "mono.wav"
+    with wave.open(str(mono), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00")
+    assert not _wav_is_48k_stereo(str(mono))
+    assert not _wav_is_48k_stereo(str(tmp_path / "x.mp3"))
+    assert not _wav_is_48k_stereo(str(tmp_path / "missing.wav"))

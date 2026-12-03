@@ -1,0 +1,323 @@
+"""Tests for command capture endpoint guard and follow-up cue ordering."""
+from __future__ import annotations
+
+from dataclasses import replace
+
+from pudgy.audio import AudioSource
+from pudgy.capture import capture_command, followup_cue, open_followup_window
+from pudgy.config import ChimeDirection, Settings
+from pudgy.logging import VoiceLogger
+from pudgy.state import LoopState
+from tests.conftest import FakeChimePlayer, FakeTranscriber, ScriptedMic, tone_bytes
+
+
+def _speech_mic(chunks: int = 4) -> ScriptedMic:
+    tone = tone_bytes(4000 / (16000 * 2), 440)[:4000]
+    assert len(tone) == 4000
+    return ScriptedMic([tone] * chunks)
+
+
+class TestCaptureCommand:
+    def test_complete_transcript_decodes_once(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        settings = replace(
+            tmp_settings,
+            cmd_end_silence=0.05,
+            cmd_end_silence_max=0.25,
+            cmd_max=0.5,
+        )
+        tr = FakeTranscriber(["set a timer for noon"])
+        cap = capture_command(
+            _speech_mic(),
+            0,
+            settings=settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+        )
+        assert cap.text == "set a timer for noon"
+        assert not cap.extended
+        assert len(tr.calls) == 1
+
+    def test_dangling_transcript_extends_once(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        settings = replace(
+            tmp_settings,
+            cmd_end_silence=0.05,
+            cmd_end_silence_max=0.25,
+            cmd_max=0.5,
+        )
+        tr = FakeTranscriber(["set a timer for", "set a timer for noon"])
+        cap = capture_command(
+            _speech_mic(),
+            0,
+            settings=settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+        )
+        assert cap.text == "set a timer for noon"
+        assert cap.extended
+        assert len(tr.calls) == 2
+
+    def test_still_incomplete_at_cap_is_accepted(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        settings = replace(
+            tmp_settings,
+            cmd_end_silence=0.05,
+            cmd_end_silence_max=0.25,
+            cmd_max=0.5,
+        )
+        tr = FakeTranscriber(["remind me to", "remind me to"])
+        cap = capture_command(
+            _speech_mic(),
+            0,
+            settings=settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+        )
+        assert cap.text == "remind me to"
+        assert cap.extended
+        assert len(tr.calls) == 2
+
+    def test_preseed_audio_is_included(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        settings = replace(
+            tmp_settings,
+            cmd_end_silence=0.05,
+            cmd_end_silence_max=0.25,
+            cmd_max=0.5,
+        )
+        tone = tone_bytes(0.5)[:4000 * 4]
+        tr = FakeTranscriber(["preseeded command"])
+        cap = capture_command(
+            ScriptedMic([]),
+            0,
+            settings=settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+            preseed=tone,
+        )
+        assert cap.text == "preseeded command"
+        assert cap.speech > 0
+
+    def test_empty_capture_ceiling_and_followup_silence(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        assert tmp_settings.cmd_empty_max == 2.0
+
+        now = [0.0]
+
+        class EmptyMic(AudioSource):
+            dead = False
+
+            def mark(self) -> int:
+                return 0
+
+            def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+                return []
+
+            def blob(self, start: int, end: int | None = None) -> bytes:
+                return b""
+
+            def wait(self, cursor: int, timeout: float = 0.25) -> None:
+                now[0] += 0.5
+
+            def stop(self) -> None:
+                pass
+
+        tr = FakeTranscriber(["unused"])
+        cap = capture_command(
+            EmptyMic(),
+            0,
+            settings=tmp_settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+            followup=False,
+            clock=lambda: now[0],
+        )
+        assert cap.text == ""
+        assert tr.calls == []
+        assert any("command: empty" in msg for _, msg in logger.recent_entries())
+
+        now[0] = 0.0
+        fup = capture_command(
+            EmptyMic(),
+            0,
+            settings=tmp_settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+            followup=True,
+            clock=lambda: now[0],
+        )
+        assert fup.text == ""
+        assert fup.waited > tmp_settings.followup_window
+
+    def test_streaming_silence_respects_empty_ceiling_and_mic_death(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        now = [0.0]
+
+        class StreamingSilenceMic(AudioSource):
+            def __init__(self) -> None:
+                self.dead = False
+                self._cursor = 0
+
+            def mark(self) -> int:
+                return self._cursor
+
+            def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+                now[0] += 0.5
+                pair = (self._cursor, b"\x00" * 4000)
+                self._cursor += 4000
+                return [pair]
+
+            def blob(self, start: int, end: int | None = None) -> bytes:
+                return b""
+
+            def wait(self, cursor: int, timeout: float = 0.25) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        tr = FakeTranscriber(["unused"])
+        cap = capture_command(
+            StreamingSilenceMic(),
+            0,
+            settings=tmp_settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+            clock=lambda: now[0],
+        )
+        assert cap.text == ""
+        assert cap.waited < tmp_settings.cmd_max
+        assert tr.calls == []
+
+        dead_mic = ScriptedMic([])
+        dead_mic.dead = True
+
+        class DeadMic(AudioSource):
+            dead = True
+
+            def mark(self) -> int:
+                return 0
+
+            def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+                return []
+
+            def blob(self, start: int, end: int | None = None) -> bytes:
+                return b""
+
+            def wait(self, cursor: int, timeout: float = 0.25) -> None:
+                raise AssertionError("dead mic must not wait")
+
+            def stop(self) -> None:
+                pass
+
+        cap_dead = capture_command(
+            DeadMic(),
+            0,
+            settings=tmp_settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+        )
+        assert cap_dead.text == ""
+
+
+class TestFollowupCueOrdering:
+    def test_up_chime_strictly_precedes_mark_and_capture(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        events: list[str] = []
+
+        class RecordingMic(AudioSource):
+            dead = False
+
+            def __init__(self) -> None:
+                self._marks = 0
+                self._chunks_returned = False
+
+            def mark(self) -> int:
+                self._marks += 1
+                events.append(f"mark{self._marks}")
+                return 1000 * self._marks
+
+            def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+                events.append(f"next:{cursor}")
+                return []
+
+            def blob(self, start: int, end: int | None = None) -> bytes:
+                return b""
+
+            def wait(self, cursor: int, timeout: float = 0.25) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        settings = replace(tmp_settings, followup_window=0.0)
+        chime = FakeChimePlayer(on_play=lambda d: events.append(f"chime:{d}"))
+        timing: dict[str, float] = {}
+        cap = open_followup_window(
+            RecordingMic(),
+            settings=settings,
+            chime=chime,
+            transcriber=FakeTranscriber(),
+            state=state,
+            logger=logger,
+            timing=timing,
+        )
+        assert cap.text == ""
+        assert events[:3] == ["chime:up", "mark1", "next:1000"]
+        assert "fup_chime" in timing
+
+    def test_chime_failure_or_nonzero_never_blocks_window(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+    ) -> None:
+        mic = ScriptedMic([])
+        timing: dict[str, float] = {}
+        chime_err = FakeChimePlayer(raises=RuntimeError("player gone"))
+        cursor = followup_cue(mic, chime_err, logger, timing=timing)
+        assert cursor == 0
+        assert "fup_chime" in timing
+        assert any("followup chime failed" in m for _, m in logger.recent_entries())
+
+        def just_ok(_d: ChimeDirection) -> None:
+            return None
+
+        cursor2 = followup_cue(mic, FakeChimePlayer(rc=1, on_play=just_ok), logger, timing=None)
+        assert cursor2 == 0

@@ -3,7 +3,7 @@ PY   := /usr/bin/python3
 DEV_PY := $(if $(wildcard $(REPO)/.venv/bin/python),$(REPO)/.venv/bin/python,$(PY))
 UNIT := pudgy-voice.service
 
-.PHONY: run restart status logs chime stop test dev install
+.PHONY: run restart status logs chime stop test lint typecheck check dev install
 
 run:            ## restart the loop (through systemd)
 	systemctl --user restart $(UNIT)
@@ -29,7 +29,15 @@ stop:
 	systemctl --user stop $(UNIT)
 
 test:           ## hermetic unit tests (no mic, no audio)
-	cd $(REPO) && $(DEV_PY) -m unittest tests.test_voice_units -v
+	cd $(REPO) && $(DEV_PY) -m pytest
+
+lint:           ## ruff lint check
+	cd $(REPO) && $(DEV_PY) -m ruff check pudgy pudgy_voice.py tests
+
+typecheck:      ## strict mypy type check
+	cd $(REPO) && $(DEV_PY) -m mypy pudgy pudgy_voice.py tests
+
+check: lint typecheck test ## run lint, strict typecheck, and unit tests
 
 install:        ## install/refresh the systemd user unit from deploy/
 	cp deploy/pudgy-voice.service ~/.config/systemd/user/pudgy-voice.service

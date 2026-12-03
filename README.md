@@ -47,7 +47,8 @@ make run         # restart the loop (server, through systemd)
 make dev         # interactive dev dashboard, in the foreground
 make logs        # tail state/voice/listen.log
 make chime       # regenerate + play both chimes
-make test        # hermetic unit tests
+make test        # hermetic unit tests (pytest)
+make check       # lint (ruff) + strict typecheck (mypy) + pytest
 make stop
 systemctl --user restart pudgy-voice      # the raw form
 journalctl --user -u pudgy-voice -f       # stdout/stderr (state/voice/run.out too)
@@ -72,7 +73,7 @@ python3 pudgy_voice.py --backend darwin --device :1
 python3 pudgy_voice.py --device list        # avfoundation / aplay -l table
 ```
 
-`--headless` and `run` never import `pv_ui` or curses: the server path is
+`--headless` and `run` never import `pudgy.ui` or `curses`: the server path is
 unchanged. macOS setup and the laptop workflow: **[docs/DEV.md](docs/DEV.md)**.
 
 Manual foreground run (debugging, Ctrl-C to stop — stop the unit first, two
@@ -85,7 +86,7 @@ loops fight over the mic):
 /usr/bin/python3 pudgy_voice.py say "hello there"    # TTS out only
 ```
 
-Audio plumbing lives in `pv_backends.py` (`LinuxBackend` = `sg audio -c`
+Audio plumbing lives in `pudgy/backends.py` (`LinuxBackend` = `sg audio -c`
 arecord/aplay/ffmpeg on `hw:1,0`; `DarwinBackend` = ffmpeg avfoundation capture
 + afplay). No ALSA literal survives outside that module.
 

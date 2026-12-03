@@ -1,0 +1,209 @@
+"""Command capture state machine with endpoint completeness guard and follow-up cue."""
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from pudgy.audio import AudioSource, amplitude_to_dbfs, pcm_peak_level, scan_levels
+from pudgy.chime import ChimePlayerProto
+from pudgy.config import Phase, Settings
+from pudgy.logging import VoiceLogger
+from pudgy.state import LoopState
+from pudgy.text import needs_more_speech
+from pudgy.transcribe import Transcriber
+
+
+@dataclass(frozen=True)
+class Capture:
+    """One command capture: the transcript plus timings for the log."""
+
+    text: str
+    speech: float  # seconds of audio above the level gate
+    decode: float  # whisper seconds spent inside this capture
+    waited: float  # wall seconds from `start` to giving up
+    extended: bool  # the endpoint guard held the gate open for a re-decode
+
+
+def followup_cue(
+    mic: AudioSource,
+    chime: ChimePlayerProto,
+    logger: VoiceLogger,
+    *,
+    fail_rc: int = -1,
+    timing: dict[str, float] | None = None,
+    perf_clock: Callable[[], float] = time.perf_counter,
+) -> int:
+    """Play the ascending 'still listening' cue and return the post-cue capture cursor."""
+    t_ch = perf_clock()
+    try:
+        rc = chime.play("up")
+    except Exception as exc:  # cue failure must never cost the follow-up turn
+        rc = fail_rc
+        logger.log(f"followup chime failed ({exc}), opening window anyway")
+    cue_s = perf_clock() - t_ch
+    cursor = mic.mark()
+    logger.log(f"followup chime played (up, rc={rc}, {int(cue_s * 1000)}ms)")
+    if timing is not None:
+        timing["fup_chime"] = cue_s
+    return cursor
+
+
+def _empty_timeout_reached(
+    *,
+    elapsed: float,
+    speech: float,
+    followup: bool,
+    settings: Settings,
+    logger: VoiceLogger,
+) -> bool:
+    """True when no speech arrived within the initial silence ceiling."""
+    if speech > 0:
+        return False
+    if not followup and elapsed > settings.cmd_empty_max:
+        logger.log(f"command: empty, nothing said within {settings.cmd_empty_max:.1f}s")
+        return True
+    return followup and elapsed > settings.followup_window
+
+
+def capture_command(
+    mic: AudioSource,
+    start: int,
+    *,
+    settings: Settings,
+    transcriber: Transcriber,
+    state: LoopState,
+    logger: VoiceLogger,
+    preseed: bytes = b"",
+    followup: bool = False,
+    clock: Callable[[], float] = time.time,
+    perf_clock: Callable[[], float] = time.perf_counter,
+) -> Capture:
+    """Collect audio from absolute offset `start` until speech ends, then transcribe."""
+    audio = bytearray(preseed)
+    state.set_phase(Phase.FOLLOWUP if followup else Phase.CAPTURE)
+    speech, silence = scan_levels(
+        preseed,
+        chunk_bytes=settings.chunk_bytes,
+        rate=settings.rate,
+        silence_rms=settings.silence_rms,
+    )
+    peak = pcm_peak_level(preseed) if preseed else 0.0
+    cursor = start
+    started = clock()
+    deadline = started + settings.cmd_max
+    gate = settings.cmd_end_silence
+    decode_total = 0.0
+    extended = False
+    decoded = False
+    text = ""
+    bps = settings.bytes_per_second
+
+    while True:
+        pairs = mic.next_chunks(cursor)
+        if not pairs:
+            if mic.dead:
+                break
+            now = clock()
+            if now > deadline or _empty_timeout_reached(
+                elapsed=now - started,
+                speech=speech,
+                followup=followup,
+                settings=settings,
+                logger=logger,
+            ):
+                break
+            mic.wait(cursor, 0.05)
+            continue
+
+        for off, data in pairs:
+            cursor = off + len(data)
+            audio += data
+            lvl = pcm_peak_level(data)
+            peak = max(peak, lvl)
+            step = len(data) / bps
+            if lvl > settings.silence_rms:
+                speech += step
+                silence = 0.0
+            else:
+                silence += step
+
+        now = clock()
+        if now > deadline or _empty_timeout_reached(
+            elapsed=now - started,
+            speech=speech,
+            followup=followup,
+            settings=settings,
+            logger=logger,
+        ):
+            break
+        if speech < settings.cmd_min_speech or silence < gate:
+            continue
+
+        t_dec = perf_clock()
+        text = transcriber.transcribe(bytes(audio)) if speech > 0 else ""
+        decode_total += perf_clock() - t_dec
+        decoded = True
+        if (
+            not extended
+            and silence < settings.cmd_end_silence_max
+            and needs_more_speech(text)
+        ):
+            extended = True
+            gate = settings.cmd_end_silence_max
+            continue
+        break
+
+    if speech > 0 and not decoded:
+        t_dec = perf_clock()
+        text = transcriber.transcribe(bytes(audio))
+        decode_total += perf_clock() - t_dec
+
+    waited = clock() - started
+    state.set_transcript(text)
+    db = amplitude_to_dbfs(peak, floor_db=-90.0)
+    if followup:
+        logger.log(
+            f"followup: peak={db:.1f} dBFS speech={speech:.1f}s "
+            f"dec={decode_total:.2f}s ext={int(extended)} text={text!r}"
+        )
+    else:
+        logger.log(
+            f"command: speech={speech:.1f}s peak={db:.1f} dBFS "
+            f"dec={decode_total:.2f}s ext={int(extended)} text={text!r}"
+        )
+    return Capture(text, speech, decode_total, waited, extended)
+
+
+def open_followup_window(
+    mic: AudioSource,
+    *,
+    settings: Settings,
+    chime: ChimePlayerProto,
+    transcriber: Transcriber,
+    state: LoopState,
+    logger: VoiceLogger,
+    timing: dict[str, float] | None = None,
+    clock: Callable[[], float] = time.time,
+    perf_clock: Callable[[], float] = time.perf_counter,
+) -> Capture:
+    """Cue, then listen: the follow-up turn's single entry point (2026-12-03)."""
+    cursor = followup_cue(
+        mic,
+        chime,
+        logger,
+        fail_rc=settings.fup_chime_rc_fail,
+        timing=timing,
+        perf_clock=perf_clock,
+    )
+    return capture_command(
+        mic,
+        cursor,
+        settings=settings,
+        transcriber=transcriber,
+        state=state,
+        logger=logger,
+        followup=True,
+        clock=clock,
+        perf_clock=perf_clock,
+    )

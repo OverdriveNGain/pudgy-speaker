@@ -76,10 +76,11 @@ python3 pudgy_voice.py --agent-cmd "mycli ask --session {session} --message {mes
 `{session}` and `{message}` are substituted per call and the template is
 split with `shlex`, so a message with spaces stays one argument.
 
-## 4. Tests
+## 4. Tests & checks
 
 ```bash
 make test            # hermetic, no mic, no audio device
+make check           # ruff + mypy --strict + pytest
 ```
 
 The backend tests pin the Linux argv byte-for-byte (card path, `sg audio -c`,
@@ -90,7 +91,7 @@ Mac before it can reach the unit.
 
 - Two loops must never run at once on one mic. Stop a local dev loop before
   restarting the server's unit (and vice versa).
-- `--headless` never imports `pv_ui`/`curses`; a traceback that mentions them
+- `--headless` never imports `pudgy.ui`/`curses`; a traceback that mentions them
   is a bug in the dev path, not the server path.
 - The meter's `|` is the `SILENCE_RMS` gate (-38.4 dBFS). A Mac mic that never
   crosses it is a macOS microphone-permission or input-gain problem, not a loop

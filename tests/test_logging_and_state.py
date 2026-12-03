@@ -1,0 +1,106 @@
+"""Tests for VoiceLogger rotation/ring buffer and thread-safe LoopState."""
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+from pudgy.config import Phase
+from pudgy.logging import VoiceLogger
+from pudgy.state import LoopState
+
+
+class TestVoiceLogger:
+    def test_writes_file_and_ring_without_double_timestamp(
+        self,
+        tmp_path: Path,
+        capsys: object,
+    ) -> None:
+        log_path = tmp_path / "voice" / "listen.log"
+        logger = VoiceLogger(log_path, console=True, clock=lambda: 1700000000.0)
+        logger.log("run: started")
+        logger.set_console(False)
+        logger.log("WAKE: 'hey pudgy'")
+
+        content = log_path.read_text(encoding="utf-8").splitlines()
+        assert len(content) == 2
+        assert content[0].endswith(" run: started")
+        assert content[1].endswith(" WAKE: 'hey pudgy'")
+
+        entries = logger.recent_entries()
+        assert entries == [(1700000000.0, "run: started"), (1700000000.0, "WAKE: 'hey pudgy'")]
+
+    def test_rotates_when_exceeding_max_bytes(self, tmp_path: Path) -> None:
+        log_path = tmp_path / "listen.log"
+        logger = VoiceLogger(log_path, max_bytes=30, console=False)
+        logger.log("first line long enough to exceed 30 bytes")
+        logger.log("second line triggers rotation")
+
+        rotated = tmp_path / "listen.log.1"
+        assert rotated.exists()
+        assert "first line" in rotated.read_text(encoding="utf-8")
+        assert "second line" in log_path.read_text(encoding="utf-8")
+
+
+class TestLoopState:
+    def test_phase_transitions_and_timestamp(self) -> None:
+        now = [100.0]
+        st = LoopState(clock=lambda: now[0])
+        assert st.snapshot().phase == Phase.IDLE
+
+        now[0] = 105.0
+        st.set_phase(Phase.SPEAK)
+        first_at = st.snapshot().phase_at
+        assert first_at == 105.0
+
+        now[0] = 110.0
+        st.set_phase(Phase.SPEAK)
+        assert st.snapshot().phase_at == first_at
+
+        st.set_phase(Phase.CAPTURE)
+        assert st.snapshot().phase == Phase.CAPTURE
+        assert st.snapshot().phase_at == 110.0
+
+    def test_level_updates_peak_decays_and_resets(self) -> None:
+        st = LoopState()
+        st.observe_level(0.5)
+        snap = st.snapshot()
+        assert snap.level == 0.5
+        assert snap.peak == 0.5
+
+        for _ in range(5):
+            st.observe_level(0.0)
+        decayed = st.snapshot().peak
+        assert 0.0 < decayed < 0.5
+
+        st.reset_meter()
+        snap = st.snapshot()
+        assert snap.level == 0.0
+        assert snap.peak == 0.0
+
+    def test_snapshot_is_a_copy(self) -> None:
+        st = LoopState()
+        st.set_reply("hello", {"cmd": 1.0})
+        snap = st.snapshot()
+        snap.timings["cmd"] = 99.0
+        assert st.snapshot().timings["cmd"] == 1.0
+        assert st.snapshot().turn == 1
+        assert snap.to_dict()["phase"] == "idle"
+
+    def test_concurrent_writers(self) -> None:
+        st = LoopState()
+
+        def worker(n: int) -> None:
+            for i in range(200):
+                st.observe_level(i / 200)
+                st.set_transcript(f"t{n}-{i}")
+                st.snapshot()
+                if i % 50 == 0:
+                    time.sleep(0)
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert st.snapshot().level >= 0.0
