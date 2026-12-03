@@ -10,9 +10,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from pudgy.audio import is_pcm_wav
+from pudgy.audio import discover_bundled_silero_vad, is_pcm_wav
 from pudgy.backends import AudioBackend, BackendError
 from pudgy.config import Settings
+from pudgy.wake import resolve_wake_onnx_models
 
 CheckStatus = Literal["ok", "warn", "fail"]
 
@@ -116,21 +117,58 @@ def run_doctor(
                     )
                 )
 
-    if settings.vad_model_path is not None:
-        model_ok = settings.vad_model_path.exists()
+    if not settings.vad_enabled:
+        results.append(CheckResult("vad:silero", "ok", "disabled (loudness gate)"))
+    else:
+        bundled = discover_bundled_silero_vad() if settings.vad_model_path is None else None
+        vad_path = settings.vad_model_path or bundled
+        model_ok = vad_path is not None and vad_path.is_file()
         ort_ok = module_exists("onnxruntime")
-        if model_ok and ort_ok:
-            vad_status: CheckStatus = "ok"
-            vad_detail = str(settings.vad_model_path)
-        else:
-            vad_status = "fail"
+        if model_ok and ort_ok and vad_path is not None:
+            suffix = " (bundled)" if bundled is not None else ""
+            results.append(CheckResult("vad:silero", "ok", f"{vad_path}{suffix}"))
+        elif settings.vad_model_path is not None:
             gaps = [
                 label
                 for label, ok in (("model missing", model_ok), ("onnxruntime missing", ort_ok))
                 if not ok
             ]
-            vad_detail = ", ".join(gaps)
-        results.append(CheckResult("vad:model", vad_status, vad_detail))
+            results.append(CheckResult("vad:silero", "fail", ", ".join(gaps)))
+        else:
+            results.append(
+                CheckResult(
+                    "vad:silero",
+                    "warn",
+                    "unavailable (falling back to loudness gate)",
+                )
+            )
+
+    wake_models = resolve_wake_onnx_models(settings.wake_onnx_path, settings.wake_dir)
+    if settings.wake_onnx_path is not None and not wake_models:
+        results.append(
+            CheckResult("wake:onnx", "fail", f"model not found: {settings.wake_onnx_path}")
+        )
+    elif wake_models:
+        oww_ok = module_exists("openwakeword")
+        names = ", ".join(p.name for p in wake_models)
+        if oww_ok:
+            results.append(CheckResult("wake:onnx", "ok", names))
+        else:
+            results.append(
+                CheckResult(
+                    "wake:onnx",
+                    "warn",
+                    f"found {names}; install openwakeword to enable instant wake",
+                )
+            )
+    else:
+        results.append(
+            CheckResult(
+                "wake:onnx",
+                "ok",
+                "none in state/voice/wake (using Whisper wake)",
+            )
+        )
 
     if settings.translate_cmd is not None:
         try:

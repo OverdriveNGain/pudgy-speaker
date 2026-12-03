@@ -113,7 +113,7 @@ def parse_log_stats(
             if ts < cutoff:
                 continue
 
-        if body.startswith("WAKE: "):
+        if body.startswith("WAKE: ") or body.startswith("WAKE (onnx): "):
             wakes += 1
         elif body.startswith("heard (no wake): "):
             unwoken += 1

@@ -74,6 +74,7 @@ class TestDoctor:
         settings = replace(
             tmp_settings,
             agent_cmd_template='openclaw --msg "unclosed',
+            vad_enabled=True,
             vad_model_path=vad_path,
             translate_cmd="tr-bin {text}",
         )
@@ -86,8 +87,53 @@ class TestDoctor:
         report, rc = format_doctor_report(results)
         assert rc == 1
         assert "[FAIL] agent" in report
-        assert "[FAIL] vad:model" in report
+        assert "[FAIL] vad:silero" in report
         assert "[FAIL] tts:translate" in report
+
+    def test_doctor_checks_bundled_vad_and_wake_onnx_drop_in(
+        self, tmp_settings: Settings
+    ) -> None:
+        wake_file = tmp_settings.wake_dir / "hey_pudgy.onnx"
+        wake_file.parent.mkdir(parents=True, exist_ok=True)
+        wake_file.write_bytes(b"onnx")
+
+        settings_on = replace(tmp_settings, mock_agent=True, vad_enabled=True)
+        res_warn = run_doctor(
+            settings_on,
+            FakeAudioBackend(),
+            which=lambda name: f"/usr/bin/{name}",
+            module_exists=lambda m: m != "openwakeword",
+        )
+        rep_warn, _ = format_doctor_report(res_warn)
+        assert "[OK]   vad:silero" in rep_warn
+        assert "(bundled)" in rep_warn
+        assert "[WARN] wake:onnx" in rep_warn
+        assert "install openwakeword" in rep_warn
+
+        res_ok = run_doctor(
+            settings_on,
+            FakeAudioBackend(),
+            which=lambda name: f"/usr/bin/{name}",
+            module_exists=lambda _: True,
+        )
+        rep_ok, _ = format_doctor_report(res_ok)
+        assert "[OK]   wake:onnx" in rep_ok
+        assert "hey_pudgy.onnx" in rep_ok
+
+        bad_wake = replace(
+            tmp_settings,
+            mock_agent=True,
+            wake_onnx_path=tmp_settings.repo_dir / "missing.onnx",
+        )
+        res_fail = run_doctor(
+            bad_wake,
+            FakeAudioBackend(),
+            which=lambda name: f"/usr/bin/{name}",
+            module_exists=lambda _: True,
+        )
+        rep_fail, rc_fail = format_doctor_report(res_fail)
+        assert rc_fail == 1
+        assert "[FAIL] wake:onnx" in rep_fail
 
     def test_linux_missing_sg_and_missing_pkg_returns_one(self, tmp_settings: Settings) -> None:
         class _FailBackend(LinuxBackend):

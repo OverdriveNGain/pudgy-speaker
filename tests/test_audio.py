@@ -5,12 +5,19 @@ import threading
 import time
 import wave
 from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
 
 from pudgy.audio import (
+    EnergySpeechDetector,
     MicBuffer,
     SegmentDetector,
+    SileroVadDetector,
     SpeechDetectorProto,
     amplitude_to_dbfs,
+    discover_bundled_silero_vad,
     is_pcm_wav,
     pcm_level,
     pcm_peak_level,
@@ -253,3 +260,113 @@ class TestHelpersAndSegmentDetector:
         assert seg is not None
         assert seg.start == 16000
         assert seg.end == 32000
+
+
+class TestSileroVadDetector:
+    def test_bundled_silero_model_rejects_pure_sine_and_respects_loudness_floor(self) -> None:
+        model = discover_bundled_silero_vad()
+        assert model is not None
+        assert model.is_file()
+
+        vad = SileroVadDetector(model, fallback_rms=0.05)
+        loud_tone = tone_bytes(0.125, freq=440)
+        # Quiet audio below room floor is rejected immediately without triggering speech.
+        assert vad.is_speech(loud_tone, 0.01) is False
+        # Loud pure 440Hz sine tone passes loudness gate, then Silero rejects it as non-speech.
+        assert vad.is_speech(loud_tone, 0.4) is False
+
+    @pytest.mark.parametrize("variant", ["v6", "v5", "v4"])
+    def test_supports_v6_v5_v4_tensor_contracts_and_reset(
+        self,
+        tmp_path: Path,
+        variant: str,
+    ) -> None:
+        model = tmp_path / f"silero_{variant}.onnx"
+        model.write_bytes(b"onnx")
+        calls: list[dict[str, object]] = []
+
+        class _FakeSession:
+            def get_inputs(self) -> list[SimpleNamespace]:
+                if variant == "v5":
+                    return [
+                        SimpleNamespace(name="input"),
+                        SimpleNamespace(name="state"),
+                        SimpleNamespace(name="sr"),
+                    ]
+                if variant == "v4":
+                    return [
+                        SimpleNamespace(name="input"),
+                        SimpleNamespace(name="sr"),
+                        SimpleNamespace(name="h"),
+                        SimpleNamespace(name="c"),
+                    ]
+                return [
+                    SimpleNamespace(name="input"),
+                    SimpleNamespace(name="h"),
+                    SimpleNamespace(name="c"),
+                ]
+
+            def run(self, _out: object, feeds: dict[str, object]) -> list[object]:
+                calls.append(feeds)
+                prob = np.array([[0.85]], dtype=np.float32)
+                if variant == "v5":
+                    return [prob, np.ones((2, 1, 128), dtype=np.float32)]
+                if variant == "v4":
+                    return [
+                        prob,
+                        np.ones((2, 1, 64), dtype=np.float32),
+                        np.full((2, 1, 64), 2.0, dtype=np.float32),
+                    ]
+                return [
+                    prob,
+                    np.ones((1, 1, 128), dtype=np.float32),
+                    np.full((1, 1, 128), 2.0, dtype=np.float32),
+                ]
+
+        vad = SileroVadDetector(
+            model,
+            fallback_rms=0.012,
+            session_factory=lambda _p: _FakeSession(),
+        )
+        chunk = b"\x10\x00" * 2000  # 125ms = 3 * 512 frames + 464 carry
+        assert vad.is_speech(chunk, 0.5) is True
+        assert len(calls) == 3
+        first_in = calls[0]["input"]
+        assert isinstance(first_in, np.ndarray)
+        expected_cols = 512 if variant == "v4" else 576
+        assert first_in.shape == (1, expected_cols)
+
+        vad.reset()
+        assert vad.is_speech(b"\x10\x00" * 512, 0.5) is True
+        if variant == "v5":
+            state_arr = calls[-1]["state"]
+            assert isinstance(state_arr, np.ndarray)
+            assert float(state_arr.max()) == 0.0
+        else:
+            h_arr = calls[-1]["h"]
+            assert isinstance(h_arr, np.ndarray)
+            assert float(h_arr.max()) == 0.0
+
+    def test_exception_logs_warning_and_falls_back_to_energy_gate(
+        self,
+        tmp_path: Path,
+        logger: VoiceLogger,
+    ) -> None:
+        model = tmp_path / "broken.onnx"
+        model.write_bytes(b"bad")
+
+        def _boom(_p: Path) -> object:
+            raise RuntimeError("corrupt onnx")
+
+        vad = SileroVadDetector(
+            model,
+            fallback_rms=0.05,
+            logger=logger,
+            session_factory=_boom,
+        )
+        assert vad.is_speech(b"\x00" * 4000, 0.1) is True
+        assert vad.is_speech(b"\x00" * 4000, 0.01) is False
+        warns = [m for _, m in logger.recent_entries() if "Silero VAD unavailable" in m]
+        assert len(warns) == 1
+        det: SpeechDetectorProto = EnergySpeechDetector(0.05)
+        assert det.is_speech(b"\x00" * 4000, 0.1) is True

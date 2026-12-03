@@ -802,3 +802,135 @@ class TestSafetyGuardrailAndProtocols:
         loop.agent = _CaptureAgent()
         assert loop.run(seconds=0.35) == 0
         assert agent_calls == ["stop"]
+
+
+class TestInstantWakeSpotterAndVad:
+    def test_instant_wake_spotter_chimes_captures_and_skips_whisper_wake_and_notifier(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        settings = replace(
+            tmp_settings,
+            cmd_end_silence=0.1,
+            cmd_end_silence_max=0.2,
+            wake_cooldown=0.0,
+        )
+        chime_done = threading.Event()
+        wake_burst = tone_bytes(0.125)
+        cmd_audio = tone_bytes(0.4) + (b"\x00" * int(16000 * 2 * 0.4))
+
+        class _GatedMicStdout(_LiveMicStdout):
+            def __init__(self) -> None:
+                super().__init__(b"")
+                self._sent_wake = False
+
+            def read(self, n: int = -1) -> bytes:
+                if self.stopped:
+                    return b""
+                if not self._sent_wake:
+                    self._sent_wake = True
+                    return wake_burst
+                if chime_done.is_set() and self._pos < len(cmd_audio):
+                    chunk = cmd_audio[self._pos : self._pos + 4000]
+                    self._pos += len(chunk)
+                    return chunk
+                time.sleep(0.01)
+                return b"\x00" * 4000
+
+        loop, _, transcriber, spoken = _make_loop(
+            settings,
+            logger,
+            state,
+            raw_audio=b"",
+            transcripts=["what time is it"],
+            agent_replies=["It is 1 PM."],
+        )
+
+        class _GateBackend(FakeAudioBackend):
+            def play(self, path: str, volume: float = 1.0, raw: bool = True) -> int:
+                rc = super().play(path, volume, raw)
+                if path == str(settings.chime_up_path):
+                    chime_done.set()
+                return rc
+
+        gate_backend = _GateBackend(proc=_LiveMicProc(_GatedMicStdout()))
+        loop.backend = gate_backend
+        loop.chimes = ChimeManager(
+            settings,
+            gate_backend,
+            logger,
+            runner=lambda argv, **k: subprocess.CompletedProcess(argv, 0, b"", b""),
+        )
+        loop.agent = AgentClient(
+            settings,
+            loop.chimes,
+            state,
+            logger,
+            runner=lambda argv, **k: subprocess.CompletedProcess(
+                argv,
+                0,
+                '{"result": {"meta": {"finalAssistantVisibleText": "It is 1 PM."}}}',
+                "",
+            ),
+        )
+
+        class _FakeSpotter:
+            def __init__(self) -> None:
+                self.ready = True
+                self.model_names = ("hey_pudgy",)
+                self.calls = 0
+                self.resets = 0
+
+            def detect(self, pcm_s16le: bytes) -> tuple[str, float] | None:
+                self.calls += 1
+                if self.calls == 1:
+                    return ("hey_pudgy", 0.91)
+                return None
+
+            def reset(self) -> None:
+                self.resets += 1
+
+        spotter = _FakeSpotter()
+        loop._wake_spotter = spotter
+        assert loop.run(once=True, seconds=2.0) == 0
+
+        # No fast=True wake Whisper decode ran; only the fast=False command decode.
+        assert all(fast is False for _, fast in transcriber.calls)
+        assert spoken == ["It is 1 PM."]
+        assert str(settings.chime_up_path) in [p for p, _, _ in gate_backend.play_calls]
+        assert spotter.resets >= 1
+        assert state.snapshot().wakes == 1
+        assert any("WAKE (onnx): 'hey_pudgy'" in m for _, m in logger.recent_entries())
+        assert not any("notify: sent" in m for _, m in logger.recent_entries())
+
+    def test_not_ready_wake_spotter_falls_back_to_whisper_wake(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        settings = replace(tmp_settings, seg_end_silence=0.25)
+        loop, _, _, spoken = _make_loop(
+            settings,
+            logger,
+            state,
+            raw_audio=_speech_then_silence(),
+            transcripts=["Hey Pudgy, fallback works", "Hey Pudgy, fallback works"],
+            agent_replies=["Fallback ok."],
+        )
+
+        class _UnreadySpotter:
+            ready = False
+            model_names = ("hey_pudgy",)
+
+            def detect(self, pcm_s16le: bytes) -> tuple[str, float] | None:
+                raise AssertionError("unready spotter must not be called")
+
+            def reset(self) -> None:
+                pass
+
+        loop._wake_spotter = _UnreadySpotter()
+        assert loop.run(seconds=0.35) == 0
+        assert spoken == ["Fallback ok."]

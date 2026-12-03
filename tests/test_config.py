@@ -61,3 +61,31 @@ class TestSettingsOverrides:
 
         monkeypatch.setenv("PUDGY_LEVEL_MODE", "")
         assert Settings.from_env(tmp_path).level_mode == "peak"
+
+    def test_vad_and_wake_threshold_defaults_and_overrides(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        defaults = Settings.from_env(tmp_path)
+        assert defaults.vad_enabled is True
+        assert defaults.vad_threshold == 0.5
+        assert defaults.wake_threshold == 0.5
+        assert defaults.wake_dir == tmp_path / "state" / "voice" / "wake"
+
+        (tmp_path / "pudgy.toml").write_text(
+            "vad_enabled = false\nvad_threshold = 0.65\nwake_threshold = 0.72\n",
+            encoding="utf-8",
+        )
+        from_toml = Settings.from_env(tmp_path)
+        assert from_toml.vad_enabled is False
+        assert from_toml.vad_threshold == 0.65
+        assert from_toml.wake_threshold == 0.72
+
+        monkeypatch.setenv("PUDGY_VAD_ENABLED", "true")
+        monkeypatch.setenv("PUDGY_VAD_THRESHOLD", "0.4")
+        monkeypatch.setenv("PUDGY_WAKE_THRESHOLD", "0.8")
+        from_env = Settings.from_env(tmp_path)
+        assert from_env.vad_enabled is True
+        assert from_env.vad_threshold == 0.4
+        assert from_env.wake_threshold == 0.8

@@ -11,12 +11,15 @@ from typing import Protocol
 
 from pudgy.audio import (
     AudioSource,
+    EnergySpeechDetector,
     MicBuffer,
     SegmentDetector,
     SileroVadDetector,
     SpeechDetectorProto,
     amplitude_to_dbfs,
+    discover_bundled_silero_vad,
     pcm_level,
+    reset_speech_detector,
     save_sample,
     scan_levels,
 )
@@ -28,7 +31,13 @@ from pudgy.safety import is_affirmative, is_barge_in_stop, is_destructive_comman
 from pudgy.state import LoopState
 from pudgy.text import fmt_timing, needs_followup, speakable
 from pudgy.transcribe import Transcriber
-from pudgy.wake import is_wake, strip_wake
+from pudgy.wake import (
+    OnnxWakeSpotter,
+    WakeSpotterProto,
+    is_wake,
+    resolve_wake_onnx_models,
+    strip_wake,
+)
 
 
 class ChimeServiceProto(Protocol):
@@ -137,6 +146,8 @@ class VoiceLoop:
         speaker: SpeakerProto,
         agent: AgentProto,
         notifier: NotifierProto,
+        speech_detector: SpeechDetectorProto | None = None,
+        wake_spotter: WakeSpotterProto | None = None,
         clock: Callable[[], float] = time.time,
         perf_clock: Callable[[], float] = time.perf_counter,
     ) -> None:
@@ -149,6 +160,8 @@ class VoiceLoop:
         self.speaker = speaker
         self.agent = agent
         self.notifier = notifier
+        self._speech_detector = speech_detector
+        self._wake_spotter = wake_spotter
         self._clock = clock
         self._perf_clock = perf_clock
         self._mic_lock = threading.Lock()
@@ -190,6 +203,8 @@ class VoiceLoop:
         mic: AudioSource,
         turn: str,
         stop_event: threading.Event | None,
+        *,
+        speech_detector: SpeechDetectorProto | None = None,
     ) -> bool:
         """Require explicit spoken confirmation before sending destructive commands."""
         if not self.settings.confirm_destructive or not is_destructive_command(turn):
@@ -214,6 +229,7 @@ class VoiceLoop:
             transcriber=self.transcriber,
             state=self.state,
             logger=self.logger,
+            speech_detector=speech_detector,
             stop_event=stop_event,
             clock=self._clock,
             perf_clock=self._perf_clock,
@@ -234,6 +250,7 @@ class VoiceLoop:
         *,
         initial_command: str,
         initial_timing: dict[str, float],
+        speech_detector: SpeechDetectorProto | None = None,
         stop_event: threading.Event | None = None,
     ) -> None:
         """Run the initial agent/TTS turn plus any chained follow-up rounds."""
@@ -243,7 +260,12 @@ class VoiceLoop:
         while turn:
             if stop_event is not None and stop_event.is_set():
                 break
-            if not self._confirm_destructive_turn(mic, turn, stop_event):
+            if not self._confirm_destructive_turn(
+                mic,
+                turn,
+                stop_event,
+                speech_detector=speech_detector,
+            ):
                 break
             round_no += 1
             tag = "" if round_no == 1 else f" [{round_no}]"
@@ -288,6 +310,7 @@ class VoiceLoop:
                 state=self.state,
                 logger=self.logger,
                 timing=timing,
+                speech_detector=speech_detector,
                 stop_event=stop_event,
                 clock=self._clock,
                 perf_clock=self._perf_clock,
@@ -317,6 +340,7 @@ class VoiceLoop:
         seg_end: int,
         close_s: float,
         wake_dec: float,
+        speech_detector: SpeechDetectorProto | None = None,
         stop_event: threading.Event | None = None,
     ) -> None:
         """Handle one confirmed wake turn and delegate follow-ups to `_run_conversation`."""
@@ -365,6 +389,7 @@ class VoiceLoop:
                 state=self.state,
                 logger=self.logger,
                 preseed=pre,
+                speech_detector=speech_detector,
                 stop_event=stop_event,
                 clock=self._clock,
                 perf_clock=self._perf_clock,
@@ -392,18 +417,109 @@ class VoiceLoop:
             mic,
             initial_command=command,
             initial_timing=base_timing,
+            speech_detector=speech_detector,
             stop_event=stop_event,
         )
         self.state.set_phase(Phase.IDLE)
 
-    def _build_speech_detector(self) -> SpeechDetectorProto | None:
-        if self.settings.vad_model_path is None:
-            return None
+    def _run_instant_wake_turn(
+        self,
+        mic: AudioSource,
+        *,
+        wake_name: str,
+        score: float,
+        segment: bytes,
+        speech_detector: SpeechDetectorProto | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        """Handle an instant ONNX wake hit: chime immediately and capture the command."""
+        save_sample(
+            segment,
+            "accept",
+            state_dir=self.settings.state_dir,
+            rate=self.settings.rate,
+            logger=self.logger,
+        )
+        self.state.count_wake()
+        self.state.set_transcript(wake_name)
+        self.state.set_phase(Phase.WAKE)
+        self.logger.log(f"WAKE (onnx): {wake_name!r} score={score:.2f}")
+
+        t_ch = self._perf_clock()
+        rc = self.chimes.play("up")
+        chime_s = self._perf_clock() - t_ch
+        chime_to = mic.mark()
+        self.logger.log(f"chime played (up, rc={rc}, {int(chime_s * 1000)}ms)")
+
+        cap = capture_command(
+            mic,
+            chime_to,
+            settings=self.settings,
+            transcriber=self.transcriber,
+            state=self.state,
+            logger=self.logger,
+            speech_detector=speech_detector,
+            stop_event=stop_event,
+            clock=self._clock,
+            perf_clock=self._perf_clock,
+        )
+        base_timing = {
+            "chime": chime_s,
+            "cmd": cap.waited,
+            "cmd_dec": cap.decode,
+        }
+        if not cap.text:
+            if stop_event is not None and stop_event.is_set():
+                self.state.set_phase(Phase.IDLE)
+                return
+            self.logger.log("command: empty, request cancelled")
+            self.logger.log(fmt_timing(base_timing, " (cancelled)"))
+            self.state.set_phase(Phase.CANCELLED)
+            self.logger.log(f"cancel chime played (down, rc={self.chimes.play('down')})")
+            self.state.set_phase(Phase.IDLE)
+            return
+
+        self._run_conversation(
+            mic,
+            initial_command=cap.text,
+            initial_timing=base_timing,
+            speech_detector=speech_detector,
+            stop_event=stop_event,
+        )
+        self.state.set_phase(Phase.IDLE)
+
+    def _build_speech_detector(self) -> SpeechDetectorProto:
+        if self._speech_detector is not None:
+            return self._speech_detector
+        if not self.settings.vad_enabled:
+            return EnergySpeechDetector(self.settings.silence_rms)
+        model_path = self.settings.vad_model_path or discover_bundled_silero_vad()
+        if model_path is None:
+            self.logger.log("vad: Silero model not found, using loudness gate")
+            return EnergySpeechDetector(self.settings.silence_rms)
         return SileroVadDetector(
-            self.settings.vad_model_path,
+            model_path,
+            threshold=self.settings.vad_threshold,
             rate=self.settings.rate,
             fallback_rms=self.settings.silence_rms,
+            logger=self.logger,
         )
+
+    def _build_wake_spotter(self) -> WakeSpotterProto | None:
+        if self._wake_spotter is not None:
+            return self._wake_spotter if self._wake_spotter.ready else None
+        paths = resolve_wake_onnx_models(
+            self.settings.wake_onnx_path,
+            self.settings.wake_dir,
+        )
+        if not paths:
+            return None
+        spotter = OnnxWakeSpotter(
+            paths,
+            threshold=self.settings.wake_threshold,
+            logger=self.logger,
+        )
+        return spotter if spotter.ready else None
 
     def run(
         self,
@@ -425,6 +541,19 @@ class VoiceLoop:
             f"{self.settings.cmd_model_name} in {self._perf_clock() - t_warm:.2f}s"
         )
 
+        speech_detector = self._build_speech_detector()
+        wake_spotter = self._build_wake_spotter()
+        if isinstance(speech_detector, SileroVadDetector):
+            self.logger.log(
+                f"vad: Silero VAD enabled (threshold={self.settings.vad_threshold:.2f}, "
+                f"silence_rms={self.settings.silence_rms})"
+            )
+        if wake_spotter is not None:
+            self.logger.log(
+                f"wake: instant ONNX active ({', '.join(wake_spotter.model_names)}, "
+                f"threshold={self.settings.wake_threshold:.2f})"
+            )
+
         proc = self.open_mic()
         mic = MicBuffer(
             proc,
@@ -444,13 +573,14 @@ class VoiceLoop:
             seg_end_silence=self.settings.seg_end_silence,
             seg_max_seconds=self.settings.seg_max_seconds,
             min_voice_chunks=self.settings.min_voice_chunks,
-            speech_detector=self._build_speech_detector(),
+            speech_detector=speech_detector,
         )
         last_wake: float | None = None
         idle_peak = 0.0
         completed_turn = False
         t0 = self._clock()
         cursor = mic.mark()
+        accept_tail_bytes = int(self.settings.bytes_per_second * 1.5)
 
         try:
             while True:
@@ -472,6 +602,41 @@ class VoiceLoop:
                     cursor = off + len(data)
                     lvl = pcm_level(data, mode=self.settings.level_mode)
                     idle_peak = max(idle_peak, lvl)
+
+                    if wake_spotter is not None:
+                        hit = wake_spotter.detect(data)
+                        if hit is None:
+                            continue
+                        now = self._clock()
+                        if (
+                            last_wake is not None
+                            and now - last_wake < self.settings.wake_cooldown
+                        ):
+                            wake_spotter.reset()
+                            continue
+                        wake_name, score = hit
+                        segment = mic.blob(max(0, cursor - accept_tail_bytes), cursor)
+                        try:
+                            last_wake = now
+                            self._run_instant_wake_turn(
+                                mic,
+                                wake_name=wake_name,
+                                score=score,
+                                segment=segment,
+                                speech_detector=speech_detector,
+                                stop_event=stop_event,
+                            )
+                        except Exception:  # fault isolation: one bad turn never kills the loop
+                            self.logger.log(f"turn failed: {traceback.format_exc(limit=3)}")
+                            self.state.set_error("turn failed")
+                            self.state.set_phase(Phase.IDLE)
+                        finally:
+                            completed_turn = True
+                            cursor = mic.mark()
+                            wake_spotter.reset()
+                            reset_speech_detector(speech_detector)
+                        break
+
                     seg = detector.feed(off, data, lvl, self._clock())
                     if seg is None:
                         continue
@@ -483,6 +648,7 @@ class VoiceLoop:
                         rate=self.settings.rate,
                         silence_rms=self.settings.silence_rms,
                         mode=self.settings.level_mode,
+                        speech_detector=speech_detector,
                     )
                     t_dec = self._perf_clock()
                     text = self.transcriber.transcribe(segment, fast=True)
@@ -509,6 +675,7 @@ class VoiceLoop:
                             seg_end=seg.end,
                             close_s=seg.close_seconds,
                             wake_dec=wake_dec,
+                            speech_detector=speech_detector,
                             stop_event=stop_event,
                         )
                     except Exception:  # fault isolation: one bad turn never kills the loop

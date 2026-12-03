@@ -53,6 +53,7 @@ class TestVoiceStats:
         current = tmp_path / "listen.log"
         rotated.write_text(
             "2026-12-03 08:00:00 heard (no wake): 'don\\'t stop'\n"
+            "2026-12-03 08:00:30 WAKE (onnx): 'hey_pudgy' score=0.92\n"
             "2026-12-03 08:01:00 barge-in: 'stop'\n",
             encoding="utf-8",
         )
@@ -62,6 +63,7 @@ class TestVoiceStats:
             encoding="utf-8",
         )
         stats = parse_log_stats(iter_log_lines(current))
+        assert stats.wakes == 1
         assert stats.top_rejected == [("don't stop", 1)]
         assert stats.barge_ins == 1
         assert stats.safety_confirmed == 1

@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 from dataclasses import replace
 
-from pudgy.audio import AudioSource
+from pudgy.audio import AudioSource, SpeechDetectorProto
 from pudgy.capture import capture_command, followup_cue, open_followup_window
 from pudgy.config import ChimeDirection, Settings
 from pudgy.logging import VoiceLogger
@@ -335,6 +335,88 @@ class TestCaptureCommand:
         )
         assert cap.text == ""
         assert tr.calls == []
+
+    def test_custom_speech_detector_ignores_loud_non_speech_noise(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        settings = replace(
+            tmp_settings,
+            cmd_empty_max=0.05,
+            cmd_end_silence=0.05,
+            cmd_max=0.5,
+        )
+        now = [0.0]
+        tone = tone_bytes(4000 / (16000 * 2), 440)[:4000]
+
+        class _RejectNoiseDetector(SpeechDetectorProto):
+            def __init__(self, accept: bool) -> None:
+                self._accept = accept
+                self.reset_calls = 0
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+            def is_speech(self, data: bytes, level: float) -> bool:
+                return self._accept
+
+        class _TimedNoiseMic(AudioSource):
+            dead = False
+
+            def __init__(self) -> None:
+                self._pos = 0
+
+            def mark(self) -> int:
+                return self._pos * 4000
+
+            def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+                now[0] += 0.1
+                idx = self._pos
+                self._pos += 1
+                data = tone if idx < 2 else (b"\x00" * 4000)
+                return [(idx * 4000, data)]
+
+            def blob(self, start: int, end: int | None = None) -> bytes:
+                return b""
+
+            def wait(self, cursor: int, timeout: float = 0.25) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        rejector = _RejectNoiseDetector(accept=False)
+        tr_skip = FakeTranscriber(["should not decode"])
+        cap_noise = capture_command(
+            _TimedNoiseMic(),
+            0,
+            settings=settings,
+            transcriber=tr_skip,
+            state=state,
+            logger=logger,
+            speech_detector=rejector,
+            clock=lambda: now[0],
+        )
+        assert rejector.reset_calls == 1
+        assert cap_noise.text == ""
+        assert tr_skip.calls == []
+
+        now[0] = 0.0
+        acceptor = _RejectNoiseDetector(accept=True)
+        tr_ok = FakeTranscriber(["set a timer"])
+        cap_voice = capture_command(
+            _TimedNoiseMic(),
+            0,
+            settings=settings,
+            transcriber=tr_ok,
+            state=state,
+            logger=logger,
+            speech_detector=acceptor,
+            clock=lambda: now[0],
+        )
+        assert cap_voice.text == "set a timer"
 
 
 class TestFollowupCueOrdering:

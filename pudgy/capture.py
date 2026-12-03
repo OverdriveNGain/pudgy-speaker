@@ -6,7 +6,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from pudgy.audio import AudioSource, amplitude_to_dbfs, pcm_level, scan_levels
+from pudgy.audio import (
+    AudioSource,
+    SpeechDetectorProto,
+    amplitude_to_dbfs,
+    pcm_level,
+    reset_speech_detector,
+    scan_levels,
+)
 from pudgy.chime import ChimePlayerProto
 from pudgy.config import Phase, Settings
 from pudgy.logging import VoiceLogger
@@ -77,6 +84,7 @@ def capture_command(
     logger: VoiceLogger,
     preseed: bytes = b"",
     followup: bool = False,
+    speech_detector: SpeechDetectorProto | None = None,
     stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.time,
     perf_clock: Callable[[], float] = time.perf_counter,
@@ -84,12 +92,14 @@ def capture_command(
     """Collect audio from absolute offset `start` until speech ends, then transcribe."""
     audio = bytearray(preseed)
     state.set_phase(Phase.FOLLOWUP if followup else Phase.CAPTURE)
+    reset_speech_detector(speech_detector)
     speech, _ = scan_levels(
         preseed,
         chunk_bytes=settings.chunk_bytes,
         rate=settings.rate,
         silence_rms=settings.silence_rms,
         mode=settings.level_mode,
+        speech_detector=speech_detector,
     )
     # Reset trailing silence so a slow wake decode never instantly closes post-chime capture.
     silence = 0.0
@@ -131,7 +141,12 @@ def capture_command(
             lvl = pcm_level(data, mode=settings.level_mode)
             peak = max(peak, lvl)
             step = len(data) / bps
-            if lvl > settings.silence_rms:
+            voiced = (
+                speech_detector.is_speech(data, lvl)
+                if speech_detector is not None
+                else (lvl > settings.silence_rms)
+            )
+            if voiced:
                 speech += step
                 silence = 0.0
             else:
@@ -196,6 +211,7 @@ def open_followup_window(
     state: LoopState,
     logger: VoiceLogger,
     timing: dict[str, float] | None = None,
+    speech_detector: SpeechDetectorProto | None = None,
     stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.time,
     perf_clock: Callable[[], float] = time.perf_counter,
@@ -219,6 +235,7 @@ def open_followup_window(
         state=state,
         logger=logger,
         followup=True,
+        speech_detector=speech_detector,
         stop_event=stop_event,
         clock=clock,
         perf_clock=perf_clock,

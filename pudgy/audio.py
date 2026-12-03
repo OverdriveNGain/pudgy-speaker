@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+import importlib.util
 import math
 import sys
 import threading
@@ -11,7 +12,10 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
+
+import numpy as np
+import numpy.typing as npt
 
 from pudgy.config import LevelMode
 from pudgy.logging import VoiceLogger
@@ -92,6 +96,7 @@ def scan_levels(
     rate: int = 16000,
     silence_rms: float = 0.012,
     mode: LevelMode = "peak",
+    speech_detector: SpeechDetectorProto | None = None,
 ) -> tuple[float, float]:
     """Return `(speech_seconds, trailing_silence_seconds)` for a PCM blob."""
     speech = 0.0
@@ -100,12 +105,39 @@ def scan_levels(
     for i in range(0, len(audio), chunk_bytes):
         chunk = audio[i : i + chunk_bytes]
         step = len(chunk) / bps
-        if pcm_level(chunk, mode=mode) > silence_rms:
+        lvl = pcm_level(chunk, mode=mode)
+        voiced = speech_detector.is_speech(chunk, lvl) if speech_detector else (lvl > silence_rms)
+        if voiced:
             speech += step
             silence = 0.0
         else:
             silence += step
     return speech, silence
+
+
+def discover_bundled_silero_vad() -> Path | None:
+    """Locate the Silero VAD ONNX model bundled inside `faster_whisper.assets`, if any."""
+    spec = importlib.util.find_spec("faster_whisper")
+    if spec is None or not spec.origin:
+        return None
+    assets = Path(spec.origin).resolve().parent / "assets"
+    if not assets.is_dir():
+        return None
+    for name in ("silero_vad_v6.onnx", "silero_vad.onnx"):
+        candidate = assets / name
+        if candidate.is_file():
+            return candidate
+    matches = sorted(assets.glob("silero_vad*.onnx"))
+    return matches[0] if matches else None
+
+
+def reset_speech_detector(detector: SpeechDetectorProto | None) -> None:
+    """Reset recurrent state on a speech detector when supported."""
+    if detector is None:
+        return
+    reset_fn = getattr(detector, "reset", None)
+    if callable(reset_fn):
+        reset_fn()
 
 
 class SpeechDetectorProto(Protocol):
@@ -124,8 +156,37 @@ class EnergySpeechDetector:
         return level > self._silence_rms
 
 
+_SileroVariant = Literal["v6", "v5", "v4"]
+
+
+def _default_silero_session(model_path: Path) -> object:
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.inter_op_num_threads = 1
+    opts.intra_op_num_threads = 1
+    opts.enable_cpu_mem_arena = False
+    opts.log_severity_level = 4
+    return ort.InferenceSession(
+        str(model_path),
+        providers=["CPUExecutionProvider"],
+        sess_options=opts,
+    )
+
+
+def _detect_silero_variant(session: object) -> _SileroVariant:
+    get_inputs = getattr(session, "get_inputs", None)
+    if callable(get_inputs):
+        names = {str(getattr(inp, "name", "")) for inp in get_inputs()}
+        if "state" in names:
+            return "v5"
+        if "h" in names and "c" in names and "sr" in names:
+            return "v4"
+    return "v6"
+
+
 class SileroVadDetector:
-    """Optional Silero VAD ONNX detector (falls back to energy gate if unavailable)."""
+    """Streaming Silero VAD ONNX detector gated by a room loudness floor."""
 
     def __init__(
         self,
@@ -134,38 +195,137 @@ class SileroVadDetector:
         threshold: float = 0.5,
         rate: int = 16000,
         fallback_rms: float = 0.012,
+        logger: VoiceLogger | None = None,
+        session_factory: Callable[[Path], object] | None = None,
     ) -> None:
         self._model_path = model_path
         self._threshold = threshold
         self._rate = rate
+        self._frame_samples = 512 if rate >= 16000 else 256
+        self._context_samples = 64 if rate >= 16000 else 32
         self._fallback = EnergySpeechDetector(fallback_rms)
+        self._logger = logger
+        self._session_factory = session_factory or _default_silero_session
         self._session: object | None = None
+        self._variant: _SileroVariant | None = None
         self._unavailable = not model_path.is_file()
+        self._warned = False
+        self._carry: npt.NDArray[np.float32] = np.zeros(0, dtype=np.float32)
+        self._context: npt.NDArray[np.float32] = np.zeros(
+            self._context_samples, dtype=np.float32
+        )
+        self._h: npt.NDArray[np.float32] | None = None
+        self._c: npt.NDArray[np.float32] | None = None
+        self._state: npt.NDArray[np.float32] | None = None
+
+    def reset(self) -> None:
+        """Clear streaming sample carry-over and recurrent LSTM states."""
+        self._carry = np.zeros(0, dtype=np.float32)
+        self._context = np.zeros(self._context_samples, dtype=np.float32)
+        if self._h is not None:
+            self._h.fill(0.0)
+        if self._c is not None:
+            self._c.fill(0.0)
+        if self._state is not None:
+            self._state.fill(0.0)
+
+    def _ensure_session(self) -> object:
+        if self._session is None:
+            session = self._session_factory(self._model_path)
+            variant = _detect_silero_variant(session)
+            self._session = session
+            self._variant = variant
+            if variant == "v5":
+                self._state = np.zeros((2, 1, 128), dtype=np.float32)
+            elif variant == "v4":
+                self._h = np.zeros((2, 1, 64), dtype=np.float32)
+                self._c = np.zeros((2, 1, 64), dtype=np.float32)
+            else:
+                self._h = np.zeros((1, 1, 128), dtype=np.float32)
+                self._c = np.zeros((1, 1, 128), dtype=np.float32)
+        return self._session
+
+    def _run_frame(
+        self,
+        session: object,
+        frame: npt.NDArray[np.float32],
+        *,
+        commit_state: bool,
+    ) -> float:
+        run_fn = getattr(session, "run", None)
+        if not callable(run_fn):
+            raise RuntimeError("ONNX session missing run()")
+        variant = self._variant or "v6"
+        if variant == "v5":
+            state = (
+                self._state
+                if self._state is not None
+                else np.zeros((2, 1, 128), dtype=np.float32)
+            )
+            window = np.concatenate([self._context, frame])[None, :]
+            sr_arr = np.array(self._rate, dtype=np.int64)
+            out = run_fn(None, {"input": window, "state": state, "sr": sr_arr})
+            if commit_state:
+                self._state = np.asarray(out[1], dtype=np.float32)
+                self._context = frame[-self._context_samples :].copy()
+            return float(np.asarray(out[0]).ravel()[0])
+        if variant == "v4":
+            h = self._h if self._h is not None else np.zeros((2, 1, 64), dtype=np.float32)
+            c = self._c if self._c is not None else np.zeros((2, 1, 64), dtype=np.float32)
+            sr_arr = np.array(self._rate, dtype=np.int64)
+            out = run_fn(None, {"input": frame[None, :], "sr": sr_arr, "h": h, "c": c})
+            if commit_state:
+                self._h = np.asarray(out[1], dtype=np.float32)
+                self._c = np.asarray(out[2], dtype=np.float32)
+            return float(np.asarray(out[0]).ravel()[0])
+
+        h = self._h if self._h is not None else np.zeros((1, 1, 128), dtype=np.float32)
+        c = self._c if self._c is not None else np.zeros((1, 1, 128), dtype=np.float32)
+        window = np.concatenate([self._context, frame])[None, :]
+        out = run_fn(None, {"input": window, "h": h, "c": c})
+        if commit_state:
+            self._h = np.asarray(out[1], dtype=np.float32)
+            self._c = np.asarray(out[2], dtype=np.float32)
+            self._context = frame[-self._context_samples :].copy()
+        return float(np.asarray(out[0]).ravel()[0])
+
+    def _warn_fallback(self, exc: Exception) -> None:
+        if not self._warned:
+            self._warned = True
+            if self._logger is not None:
+                self._logger.log(
+                    f"vad: Silero VAD unavailable ({exc}), falling back to loudness gate"
+                )
 
     def is_speech(self, data: bytes, level: float) -> bool:
+        # Combined gate: audio must meet the room loudness floor before invoking VAD.
+        if not self._fallback.is_speech(data, level):
+            return False
         if self._unavailable:
-            return self._fallback.is_speech(data, level)
+            return True
+        usable = len(data) - (len(data) % 2)
+        if usable <= 0:
+            return False
         try:
-            import numpy as np
-
-            if self._session is None:
-                import onnxruntime as ort
-
-                self._session = ort.InferenceSession(str(self._model_path))
-            samples = _decode_s16le(data)
-            if samples is None:
-                return False
-            audio = np.asarray(samples, dtype=np.float32) / 32768.0
-            run_fn = getattr(self._session, "run", None)
-            if run_fn is None:
-                return self._fallback.is_speech(data, level)
-            sr_arr = np.array(self._rate, dtype=np.int64)
-            out = run_fn(None, {"input": audio[None, :], "sr": sr_arr})
-            prob = float(out[0].ravel()[0])
-            return prob >= self._threshold
-        except Exception:
+            session = self._ensure_session()
+            pcm = np.frombuffer(data[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+            self._carry = np.concatenate([self._carry, pcm]) if self._carry.size else pcm
+            max_prob = 0.0
+            frames_run = 0
+            while len(self._carry) >= self._frame_samples:
+                frame = self._carry[: self._frame_samples]
+                self._carry = self._carry[self._frame_samples :]
+                prob = self._run_frame(session, frame, commit_state=True)
+                max_prob = max(max_prob, prob)
+                frames_run += 1
+            if frames_run == 0 and self._carry.size > 0:
+                padded = np.pad(self._carry, (0, self._frame_samples - self._carry.size))
+                max_prob = self._run_frame(session, padded, commit_state=False)
+            return max_prob >= self._threshold
+        except Exception as exc:
             self._unavailable = True
-            return self._fallback.is_speech(data, level)
+            self._warn_fallback(exc)
+            return True
 
 
 @dataclass(frozen=True)
@@ -206,7 +366,7 @@ class SegmentDetector:
         self._last_voice_at = 0.0
 
     def reset(self) -> None:
-        """Discard any in-progress segment and preroll history."""
+        """Discard any in-progress segment, preroll history, and neural VAD state."""
         self._preroll.clear()
         self._preroll_bytes = 0
         self._voice_streak = 0
@@ -214,6 +374,7 @@ class SegmentDetector:
         self._seg_start = None
         self._silence = 0.0
         self._last_voice_at = 0.0
+        reset_speech_detector(self._detector)
 
     def feed(self, off: int, data: bytes, level: float, now: float) -> CompletedSegment | None:
         """Consume one PCM chunk; return a CompletedSegment when trailing silence cuts it."""

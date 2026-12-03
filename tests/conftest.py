@@ -190,6 +190,7 @@ def tmp_settings(tmp_path: Path) -> Settings:
         log_path=state_dir / "listen.log",
         piper_model_path=state_dir / "piper" / "en_US-ryan-medium.onnx",
         notify_script_path=ws / "scripts" / "telegram_send.py",
+        vad_enabled=False,
     )
 
 

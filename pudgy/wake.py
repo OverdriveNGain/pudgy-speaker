@@ -3,8 +3,13 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol
+
+import numpy as np
+
+from pudgy.logging import VoiceLogger
 
 # Whisper hears "pudgy" as many phonetic variants on a far-field mic (fudgy,
 # budget, pudge). Accept close phonetic matches, but require a wake prefix
@@ -83,39 +88,127 @@ def strip_wake(text: str) -> str:
     return " ".join(words).strip(" ,.?!")
 
 
-class WakeSpotterProto(Protocol):
-    """Optional fast wake-word spotter interface (e.g. openWakeWord ONNX)."""
+def resolve_wake_onnx_models(
+    wake_onnx_path: Path | None,
+    wake_dir: Path,
+) -> tuple[Path, ...]:
+    """Resolve one or more custom wake `.onnx` paths from config or the drop-in folder."""
+    if wake_onnx_path is not None:
+        if wake_onnx_path.is_dir():
+            return tuple(sorted(wake_onnx_path.glob("*.onnx")))
+        if wake_onnx_path.is_file():
+            return (wake_onnx_path,)
+        return ()
+    if wake_dir.is_dir():
+        return tuple(sorted(wake_dir.glob("*.onnx")))
+    return ()
 
-    def score(self, pcm_s16le: bytes) -> float: ...
+
+class WakeSpotterProto(Protocol):
+    """Optional streaming wake-word spotter interface (e.g. openWakeWord ONNX)."""
+
+    @property
+    def ready(self) -> bool: ...
+
+    @property
+    def model_names(self) -> tuple[str, ...]: ...
+
+    def detect(self, pcm_s16le: bytes) -> tuple[str, float] | None: ...
+
+    def reset(self) -> None: ...
+
+
+def _default_openwakeword_factory(model_paths: list[str]) -> object:
+    from openwakeword.model import Model
+
+    return Model(wakeword_models=model_paths, inference_framework="onnx")
 
 
 class OnnxWakeSpotter:
-    """Lazy ONNX wake-word spotter adapter (returns 0.0 when model/runtime unavailable)."""
+    """Streaming openWakeWord adapter over one or more custom `.onnx` wake models."""
 
-    def __init__(self, model_path: Path) -> None:
-        self._model_path = model_path
-        self._session: object | None = None
-        self._unavailable = not model_path.is_file()
+    _FRAME_BYTES: int = 2560  # 1280 s16le samples = 80 ms @ 16 kHz
 
-    def score(self, pcm_s16le: bytes) -> float:
-        if self._unavailable or not pcm_s16le:
-            return 0.0
-        try:
-            import numpy as np
+    def __init__(
+        self,
+        model_paths: Sequence[Path],
+        *,
+        threshold: float = 0.5,
+        logger: VoiceLogger | None = None,
+        model_factory: Callable[[list[str]], object] | None = None,
+    ) -> None:
+        self._model_paths = tuple(p for p in model_paths if p.is_file())
+        self._threshold = threshold
+        self._logger = logger
+        self._model: object | None = None
+        self._pcm_buf = bytearray()
+        self._unavailable = len(self._model_paths) == 0
 
-            if self._session is None:
-                import onnxruntime as ort
+        if not self._unavailable:
+            factory = model_factory or _default_openwakeword_factory
+            try:
+                self._model = factory([str(p) for p in self._model_paths])
+            except ImportError:
+                self._unavailable = True
+                if self._logger is not None:
+                    self._logger.log(
+                        "wake: custom model(s) found but 'openwakeword' is not installed; "
+                        "falling back to Whisper wake"
+                    )
+            except Exception as exc:
+                self._unavailable = True
+                if self._logger is not None:
+                    self._logger.log(
+                        f"wake: failed to load custom wake model(s) ({exc}); "
+                        "falling back to Whisper wake"
+                    )
 
-                self._session = ort.InferenceSession(str(self._model_path))
-            usable = len(pcm_s16le) - (len(pcm_s16le) % 2)
-            if usable <= 0:
-                return 0.0
-            pcm = np.frombuffer(pcm_s16le[:usable], dtype=np.int16).astype(np.float32)
-            run_fn = getattr(self._session, "run", None)
-            if run_fn is None:
-                return 0.0
-            out = run_fn(None, {"input": pcm[None, :]})
-            return float(out[0].ravel()[0])
-        except Exception:
+    @property
+    def ready(self) -> bool:
+        return (not self._unavailable) and (self._model is not None)
+
+    @property
+    def model_names(self) -> tuple[str, ...]:
+        return tuple(p.stem for p in self._model_paths)
+
+    def reset(self) -> None:
+        self._pcm_buf.clear()
+        if self._model is not None:
+            reset_fn = getattr(self._model, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
+
+    def detect(self, pcm_s16le: bytes) -> tuple[str, float] | None:
+        """Consume raw s16le 16 kHz PCM and return `(model_name, score)` on wake hit."""
+        if not self.ready or not pcm_s16le:
+            return None
+        predict_fn = getattr(self._model, "predict", None)
+        if not callable(predict_fn):
             self._unavailable = True
-            return 0.0
+            return None
+
+        self._pcm_buf.extend(pcm_s16le)
+        best_hit: tuple[str, float] | None = None
+        try:
+            while len(self._pcm_buf) >= self._FRAME_BYTES:
+                frame = bytes(self._pcm_buf[: self._FRAME_BYTES])
+                del self._pcm_buf[: self._FRAME_BYTES]
+                samples = np.frombuffer(frame, dtype=np.int16)
+                scores = predict_fn(samples)
+                if not isinstance(scores, Mapping):
+                    continue
+                for name, raw_score in scores.items():
+                    score = float(raw_score)
+                    if score >= self._threshold and (
+                        best_hit is None or score > best_hit[1]
+                    ):
+                        best_hit = (str(name), score)
+        except Exception as exc:
+            self._unavailable = True
+            self._pcm_buf.clear()
+            if self._logger is not None:
+                self._logger.log(
+                    f"wake: custom wake model error ({exc}); falling back to Whisper wake"
+                )
+            return None
+        return best_hit

@@ -160,8 +160,11 @@ class Settings:
     silence_rms: float = 0.012  # ~ -38 dBFS
     level_mode: LevelMode = "peak"
     min_voice_chunks: int = 1
+    vad_enabled: bool = True
+    vad_threshold: float = 0.5
     vad_model_path: Path | None = None
     wake_onnx_path: Path | None = None
+    wake_threshold: float = 0.5
     preroll_seconds: float = 0.30  # audio kept before the level trigger
     buffer_seconds: float = 45.0  # rolling mic buffer (transcribe/chime windows live here)
 
@@ -242,6 +245,10 @@ class Settings:
     def chime_ack_path(self) -> Path:
         return self.state_dir / "chime-ack.wav"
 
+    @property
+    def wake_dir(self) -> Path:
+        return self.state_dir / "wake"
+
     @classmethod
     def from_env(
         cls,
@@ -308,8 +315,11 @@ class Settings:
                 1,
                 _as_int(pick("min_voice_chunks", "PUDGY_MIN_VOICE_CHUNKS", 1), 1),
             ),
+            vad_enabled=_as_bool(pick("vad_enabled", "PUDGY_VAD_ENABLED", True), True),
+            vad_threshold=_as_float(pick("vad_threshold", "PUDGY_VAD_THRESHOLD", 0.5), 0.5),
             vad_model_path=vad_path,
             wake_onnx_path=wake_onnx,
+            wake_threshold=_as_float(pick("wake_threshold", "PUDGY_WAKE_THRESHOLD", 0.5), 0.5),
             chime_volume=_as_float(pick("chime_volume", "PUDGY_CHIME_VOLUME", 0.6), 0.6),
             wake_model_name=str(pick("wake_model_name", "PUDGY_WAKE_MODEL", "tiny.en")),
             cmd_model_name=str(pick("cmd_model_name", "PUDGY_CMD_MODEL", "base.en")),
