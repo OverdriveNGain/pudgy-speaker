@@ -367,7 +367,8 @@ class Speaker:
         self._settings.state_dir.mkdir(parents=True, exist_ok=True)
         self._state.set_phase(Phase.SPEAK)
         t_render = self._perf_clock()
-        nest_say = None if self._settings.translate_cmd else self._load_nest_say()
+        nest_say_tried = not bool(self._settings.translate_cmd)
+        nest_say = self._load_nest_say() if nest_say_tried else None
         spoken = self._translate_if_tagalog(text, nest_say)
         already_translated = bool(self._settings.translate_cmd) or (nest_say is not None)
 
@@ -394,7 +395,7 @@ class Speaker:
         if should_stop is not None and should_stop():
             return True
 
-        if nest_say is None:
+        if nest_say is None and not nest_say_tried:
             nest_say = self._load_nest_say()
         if nest_say is None:
             if self._backend.name == "darwin":

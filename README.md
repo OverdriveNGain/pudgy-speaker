@@ -158,7 +158,7 @@ that invites another turn reopens the window.
 
 ### Configuration & Safety
 
-Tunables in [pudgy/config.py](pudgy/config.py) can be overridden without editing code via an optional `pudgy.toml` at repo root or `PUDGY_*` environment variables (`PUDGY_CARD=auto`, `PUDGY_LEVEL_MODE=rms`, `PUDGY_MIN_VOICE_CHUNKS=2`, `PUDGY_VAD_ENABLED=true`, `PUDGY_VAD_THRESHOLD=0.5`, `PUDGY_BARGE_IN=true`, `PUDGY_CONFIRM_DESTRUCTIVE=true`, `PUDGY_TRANSLATE_CMD=...`, `PUDGY_VAD_MODEL=...`, `PUDGY_WAKE_ONNX=...`, `PUDGY_WAKE_THRESHOLD=0.5`).
+Tunables in [pudgy/config.py](pudgy/config.py) can be overridden without editing code via an optional `pudgy.toml` at repo root or `PUDGY_*` environment variables (`PUDGY_CARD=auto`, `PUDGY_LEVEL_MODE=rms`, `PUDGY_MIN_VOICE_CHUNKS=2`, `PUDGY_VAD_ENABLED=true`, `PUDGY_VAD_THRESHOLD=0.5`, `PUDGY_BARGE_IN=true`, `PUDGY_CONFIRM_DESTRUCTIVE=true`, `PUDGY_TRANSLATE_CMD=...`, `PUDGY_VAD_MODEL=...`, `PUDGY_WAKE_ONNX=...`, `PUDGY_WAKE_THRESHOLD=0.35`).
 Silero human-voice VAD (bundled inside `faster-whisper`) runs on by default alongside the `silence_rms` loudness gate; drop trained `openWakeWord` `.onnx` models (e.g. `hey_pudgy.onnx`, `okay_pudgy.onnx`) into `models/wake/` (commit to Git — zero extra pip installs needed!) or `state/voice/wake/` to enable instant wake detection.
 Piper TTS pipelines multi-sentence replies so sentence 1 plays while sentence 2 renders, and destructive/external commands ask for spoken confirmation by default (`--no-confirm-destructive` disables).
 

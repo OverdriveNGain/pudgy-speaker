@@ -96,13 +96,8 @@ class ChimeManager:
                 "-i",
                 "anullsrc=r=48000:cl=stereo",
             ]
-            flt = (
-                "[0][1]concat=n=2:v=0:a=1,volume=6.0,asplit=2[a][b];"
-                "[a]adelay=0|0[aa];[b]adelay=700|700[bb];"
-                "[aa][bb]amix=inputs=2:duration=longest:dropout_transition=0,"
-                "volume=1.4,apad=pad_dur=0.25[aout]"
-            )
-            dur = "1.3"
+            flt = "[0][1]concat=n=2:v=0:a=1,volume=6.0,volume=1.1,apad=pad_dur=0.22[aout]"
+            dur = "0.62"
         return [
             *base,
             *inputs,

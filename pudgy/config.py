@@ -164,12 +164,12 @@ class Settings:
     vad_threshold: float = 0.5
     vad_model_path: Path | None = None
     wake_onnx_path: Path | None = None
-    wake_threshold: float = 0.5
+    wake_threshold: float = 0.35
     preroll_seconds: float = 0.30  # audio kept before the level trigger
     buffer_seconds: float = 45.0  # rolling mic buffer (transcribe/chime windows live here)
 
     # Chimes
-    chime_ver: str = "v5-ack"  # bump whenever a chime recipe changes
+    chime_ver: str = "v6-single-up"  # bump whenever a chime recipe changes
     chime_volume: float = 0.6  # -4.5 dB, Jeremy 2026-12-02: 20% perceived quieter
     # 2026-12-03: rc recorded for the follow-up cue when chime() itself raised (a
     # player failure still opens the window; the cue is a nicety, the turn is not).
@@ -327,7 +327,7 @@ class Settings:
             vad_threshold=_as_float(pick("vad_threshold", "PUDGY_VAD_THRESHOLD", 0.5), 0.5),
             vad_model_path=vad_path,
             wake_onnx_path=wake_onnx,
-            wake_threshold=_as_float(pick("wake_threshold", "PUDGY_WAKE_THRESHOLD", 0.5), 0.5),
+            wake_threshold=_as_float(pick("wake_threshold", "PUDGY_WAKE_THRESHOLD", 0.35), 0.35),
             chime_volume=_as_float(pick("chime_volume", "PUDGY_CHIME_VOLUME", 0.6), 0.6),
             wake_model_name=str(pick("wake_model_name", "PUDGY_WAKE_MODEL", "tiny.en")),
             cmd_model_name=str(pick("cmd_model_name", "PUDGY_CMD_MODEL", "base.en")),
