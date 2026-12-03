@@ -371,6 +371,99 @@ class TestEmptyCaptureCeiling(unittest.TestCase):
         self.assertEqual(pv.CMD_EMPTY_MAX, 2.0)
 
 
+class TestFollowupCue(unittest.TestCase):
+    """U1 (2026-12-03): the ascending cue opens the follow-up window.
+
+    Ordering contract, pinned here because it is invisible in the log when it
+    breaks: chime("up") -> mic.mark() -> capture_command(start=that mark,
+    followup=True), and the chime seconds land in timing["fup_chime"].
+    No audio device: chime() and capture_command() are both replaced.
+    """
+
+    def setUp(self):
+        import pudgy_voice as pv
+        self.pv = pv
+        self.events = []
+        self.timing = {}
+
+        class FakeMic:
+            def __init__(self, events):
+                self.events = events
+                self.marks = 0
+
+            def mark(self):
+                self.marks += 1
+                self.events.append(f"mark{self.marks}")
+                return 1000 * self.marks
+
+        self.mic = FakeMic(self.events)
+        self._real_chime = pv.chime
+        self._real_capture = pv.capture_command
+
+    def tearDown(self):
+        self.pv.chime = self._real_chime
+        self.pv.capture_command = self._real_capture
+
+    def _patch(self, chime_result=0, chime_raises=None):
+        pv = self.pv
+        events = self.events
+        seen = {}
+
+        def fake_chime(direction="up"):
+            events.append(f"chime:{direction}")
+            if chime_raises is not None:
+                raise chime_raises
+            return chime_result
+
+        def fake_capture(mic, start, preseed=b"", followup=False):
+            events.append("capture")
+            seen["start"] = start
+            seen["followup"] = followup
+            return pv.Capture("", 0.0, 0.0, 0.0, False)
+
+        pv.chime = fake_chime
+        pv.capture_command = fake_capture
+        return seen
+
+    def test_up_chime_is_played_before_capture(self):
+        seen = self._patch()
+        self.pv.open_followup_window(self.mic, self.timing)
+
+        self.assertEqual(self.events, ["chime:up", "mark1", "capture"])
+        self.assertIn("fup_chime", self.timing)
+        self.assertGreaterEqual(self.timing["fup_chime"], 0.0)
+        # The window is timed from the cursor taken AFTER the cue, so the cue
+        # audio is never the captured command and never eats FOLLOWUP_WINDOW.
+        self.assertEqual(seen["start"], 1000)   # mark taken right after chime
+        self.assertTrue(seen["followup"])
+
+    def test_nonzero_chime_still_opens_the_window(self):
+        seen = self._patch(chime_result=1)
+        self.pv.open_followup_window(self.mic, self.timing)
+        self.assertEqual(self.events, ["chime:up", "mark1", "capture"])
+        self.assertEqual(seen["start"], 1000)
+        self.assertIn("fup_chime", self.timing)
+
+    def test_chime_exception_never_blocks_the_turn(self):
+        seen = self._patch(chime_raises=RuntimeError("player gone"))
+        self.pv.open_followup_window(self.mic, self.timing)
+        self.assertEqual(self.events, ["chime:up", "mark1", "capture"])
+        self.assertEqual(seen["start"], 1000)
+        self.assertIn("fup_chime", self.timing)
+
+    def test_timing_has_no_room_requirement(self):
+        """timing is optional: open_followup_window must work with None."""
+        self._patch()
+        cap = self.pv.open_followup_window(self.mic, None)
+        self.assertEqual(cap.text, "")
+        self.assertEqual(self.events, ["chime:up", "mark1", "capture"])
+
+    def test_fup_chime_renders_after_play(self):
+        got = self.pv.fmt_timing({"fup_chime": 1.31, "play": 2.0,
+                                  "cmd": 1.0})
+        self.assertEqual(got, "timing: cmd=1.00 play=2.00 fup_chime=1.31")
+
+
 # The 2026-12-02 latency additions live in their own module (this file was
 # getting long); importing the classes here keeps
 # `python3 -m unittest tests.test_voice_units` collecting all of them.

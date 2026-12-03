@@ -132,6 +132,9 @@ CMD_EMPTY_MAX = 2.0
 # or above the constant: 0.35 -> 0.375s, 0.30 -> 0.375s, 0.25 -> 0.250s.
 SEG_END_SILENCE = 0.35   # silence that ends a speech segment (was 0.55)
 FOLLOWUP_WINDOW = 4.0    # Jeremy 2026-12-02: 4s to start a follow-up turn
+# 2026-12-03: rc recorded for the follow-up cue when chime() itself raised (a
+# player failure still opens the window; the cue is a nicety, the turn is not).
+FUP_CHIME_RC_FAIL = -1
 WAKE_COOLDOWN = 2.0
 SENTENCE_GAP = 0.30      # silence between spoken sentences (Jeremy 2026-12-02)
 PREROLL_SECONDS = 0.30   # audio kept before the level trigger
@@ -424,8 +427,10 @@ def needs_followup(text: str) -> bool:
     return any(p in t for p in FOLLOWUP_PHRASES)
 
 
+# "fup_chime" sits right after "play": both are pure speaker time on the same
+# turn (the follow-up cue is played as the reply audio ends). 2026-12-03.
 TIMING_ORDER = ("close", "wake", "chime", "cmd", "cmd_dec", "ack", "agent",
-                "overlap", "tts", "play")
+                "overlap", "tts", "play", "fup_chime")
 
 
 def fmt_timing(parts: dict[str, float], tag: str = "") -> str:
@@ -696,6 +701,45 @@ class Capture(NamedTuple):
     decode: float      # whisper seconds spent inside this capture
     waited: float      # wall seconds from `start` to giving up
     extended: bool     # the endpoint guard held the gate open for a re-decode
+
+
+def followup_cue(mic: "MicBuffer", timing: dict[str, float] | None = None) -> int:
+    """Play the ascending "still listening" cue; return the capture cursor.
+
+    2026-12-03 (Jeremy): a reply that invites another turn used to drop straight
+    into a silent 4s window, so there was no way to tell "still listening" from
+    "done". The cue now lands the moment the reply audio ends.
+
+    The returned cursor is taken AFTER the cue finishes, for two reasons: the
+    ~1.3s tone must never be captured as the follow-up command, and (because the
+    caller times the window from that cursor) the cue must not eat into
+    `FOLLOWUP_WINDOW` -- the user gets the full 4s of listening after the cue.
+
+    A cue failure must never cost the turn: the error is logged and the window
+    opens anyway.
+    """
+    t_ch = time.perf_counter()
+    try:
+        rc = chime("up")
+    except Exception as exc:
+        rc = FUP_CHIME_RC_FAIL
+        log(f"followup chime failed ({exc}), opening window anyway")
+    cue_s = time.perf_counter() - t_ch
+    cursor = mic.mark()
+    log(f"followup chime played (up, rc={rc}, {int(cue_s * 1000)}ms)")
+    if timing is not None:
+        timing["fup_chime"] = cue_s
+    return cursor
+
+
+def open_followup_window(mic: "MicBuffer",
+                         timing: dict[str, float] | None = None) -> Capture:
+    """Cue, then listen: the follow-up turn's one entry point (2026-12-03).
+
+    Split out so the ordering contract -- ascending chime strictly before
+    `capture_command()` -- is testable without a mic (see tests).
+    """
+    return capture_command(mic, followup_cue(mic, timing), followup=True)
 
 
 def capture_command(mic: "MicBuffer", start: int, preseed: bytes = b"",
@@ -1056,13 +1100,21 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                         log(f"followup needed{tag}: {listen}")
                         if not listen:
                             break
-                        # Window opens silently (a reply ending is cue enough);
-                        # only a silent close gets the descending tone.
-                        cursor = mic.mark()
-                        cap = capture_command(mic, cursor, followup=True)
+                        # Ascending cue now opens the window (Jeremy 2026-12-03):
+                        # it plays as the reply ends, and the window is timed
+                        # from AFTER the cue so the ~1.3s tone neither becomes
+                        # the captured command nor eats the 4s listening time.
+                        # Only a silent close still gets the descending tone.
+                        cap = open_followup_window(mic, timing)
                         cursor = mic.mark()
                         turn = cap.text
+                        # Keep the cue seconds on the line for the round it opened
+                        # (2026-12-03): fmt_timing ran before the cue was played,
+                        # so this is the only turn whose line can show it.
+                        cue = timing.get("fup_chime")
                         timing = {"cmd": cap.waited, "cmd_dec": cap.decode}
+                        if cue is not None:
+                            timing["fup_chime"] = cue
                         if not turn:
                             log(f"followup{tag}: nothing within {FOLLOWUP_WINDOW:.0f}s")
                             chime("down")
