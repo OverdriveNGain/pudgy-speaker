@@ -45,6 +45,7 @@ Installed as a systemd user unit (`~/.config/systemd/user/pudgy-voice.service`),
 make status      # unit state + process count
 make run         # restart the loop (server, through systemd)
 make dev         # interactive dev dashboard, in the foreground
+make dev-mock    # interactive dev dashboard with canned agent replies (offline)
 make logs        # tail state/voice/listen.log
 make chime       # regenerate + play both chimes
 make test        # hermetic unit tests (pytest)

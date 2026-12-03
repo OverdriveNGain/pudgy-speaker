@@ -3,7 +3,7 @@ PY   := /usr/bin/python3
 DEV_PY := $(if $(wildcard $(REPO)/.venv/bin/python),$(REPO)/.venv/bin/python,$(PY))
 UNIT := pudgy-voice.service
 
-.PHONY: run restart status logs chime stop test lint typecheck check doctor stats dev install
+.PHONY: run restart status logs chime stop test lint typecheck check doctor stats dev dev-mock install
 
 run:            ## restart the loop (through systemd)
 	systemctl --user restart $(UNIT)
@@ -20,7 +20,10 @@ logs:           ## follow the loop log
 	tail -f $(REPO)/state/voice/listen.log
 
 dev:            ## interactive dev dashboard (local; stop the unit first)
-	cd $(REPO) && $(DEV_PY) pudgy_voice.py
+	cd $(REPO) && $(DEV_PY) pudgy_voice.py $(ARGS)
+
+dev-mock:       ## interactive dev dashboard with canned agent replies (offline Mac dev)
+	cd $(REPO) && $(DEV_PY) pudgy_voice.py --mock-agent $(ARGS)
 
 chime:          ## regenerate + play both chimes (ascending, then descending)
 	$(DEV_PY) $(REPO)/pudgy_voice.py chime
