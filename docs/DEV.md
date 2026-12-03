@@ -22,7 +22,7 @@ pip install -e ".[dev]" onnxruntime
 
 *(What's already included without extra steps:)*
 - **Smart Voice Filter (Silero VAD):** bundled inside `faster-whisper` and on by default.
-- **Instant Wake (`hey pudgy` / `okay pudgy`):** tracked in Git under [models/wake/pudgy.onnx](../models/wake/pudgy.onnx) + [models/wake/features/](../models/wake/features).
+- **Instant Wake (`hey pudgy` / `okay pudgy` / `hello pudgy`):** tracked in Git under [models/wake/pudgy.onnx](../models/wake/pudgy.onnx) + [models/wake/features/](../models/wake/features).
 - **Chimes:** `up`, `down`, and `ack` auto-render locally into `state/voice/chime-*.wav` via `ffmpeg`.
 - **Piper voice (optional on Mac):** if `state/voice/piper/en_US-ryan-medium.onnx` + `piper` aren't installed locally, Pudgy automatically falls back to macOS `/usr/bin/say` (interruptible when `--barge-in` or `q` is used). `faster-whisper` downloads `tiny.en` and `base.en` once on first run (`~/.cache/huggingface`).
 - **`nest_say.py`:** optional OpenClaw workspace helper; missing it simply logs one `translate skipped:` line and proceeds cleanly in English.

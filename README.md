@@ -1,6 +1,7 @@
 # Pudgy Speaker — local voice loop for the EMEET OfficeCore M1A
 
-Always-on, local-first voice loop. Say **"Hey Pudgy"** or **"Okay Pudgy"**,
+Always-on, local-first voice loop. Say **"Hey Pudgy"**, **"Okay Pudgy"**, or
+**"Hello Pudgy"**,
 hear a quick ascending chime, ask your question, and Pudgy answers out loud
 through the same speakerphone. Only the `openclaw agent` call (and optional
 DeepSeek fallback TTS / translation) leaves the machine; VAD, wake spotting,
@@ -128,7 +129,7 @@ MacBook setup and laptop workflow: **[docs/DEV.md](docs/DEV.md)**.
 - **Instant Wake (`openWakeWord` pure ONNX, [pudgy/wake.py](pudgy/wake.py)).**
   Automatically loads custom `.onnx` wake classifiers from `models/wake/`
   (tracked in Git — [models/wake/pudgy.onnx](models/wake/pudgy.onnx) for *"hey
-  pudgy"* / *"okay pudgy"*, provenance in
+  pudgy"* / *"okay pudgy"* / *"hello pudgy"*, provenance in
   [models/wake/source.txt](models/wake/source.txt)) and `state/voice/wake/`,
   streaming 80 ms frames through bundled Apache-2.0 feature extractors in
   [models/wake/features/](models/wake/features) using `onnxruntime` + `numpy`

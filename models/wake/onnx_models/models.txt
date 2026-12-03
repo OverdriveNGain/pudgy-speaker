@@ -1,0 +1,20 @@
+Trained openWakeWord models for Pudgy
+=====================================
+
+Convention:
+  - Stored models in this folder always use descriptive names (never `pudgy.onnx`).
+  - To activate a model, move the current `models/wake/pudgy.onnx` back here under
+    its descriptive name, then move the desired `.onnx` file to `models/wake/pudgy.onnx`.
+  - Pudgy only auto-loads top-level `models/wake/*.onnx` files; `onnx_models/` is ignored.
+
+Models:
+
+1. pudgy_hey_okay_hello.onnx  [ACTIVE at models/wake/pudgy.onnx]
+   Wake words:   hey pudgy, okay pudgy, hello pudgy
+   Trained with: https://colab.research.google.com/github/amandamarielux/openwakeword_update_sept_2026/blob/main/wakeword_trainer_HA.ipynb#scrollTo=vRXKNP2EF-Ip
+   Date:         2026-12-03
+
+2. pudgy_hey_okay.onnx        [STORED in models/wake/onnx_models/pudgy_hey_okay.onnx]
+   Wake words:   hey pudgy, okay pudgy
+   Trained with: https://colab.research.google.com/github/amandamarielux/openwakeword_update_sept_2026/blob/main/wakeword_trainer_HA.ipynb#scrollTo=vRXKNP2EF-Ip
+   Date:         2026-12-03

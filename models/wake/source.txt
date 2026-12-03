@@ -1,4 +1,6 @@
-Model: pudgy.onnx
-Target phrases: hey pudgy, okay pudgy
-Trained with: https://colab.research.google.com/github/amandamarielux/openwakeword_update_sept_2026/blob/main/wakeword_trainer_HA.ipynb#scrollTo=vRXKNP2EF-Ip
-Date: 2026-12-03
+Active model: pudgy.onnx (pudgy_hey_okay_hello.onnx)
+  Target phrases: hey pudgy, okay pudgy, hello pudgy
+  Trained with: https://colab.research.google.com/github/amandamarielux/openwakeword_update_sept_2026/blob/main/wakeword_trainer_HA.ipynb#scrollTo=vRXKNP2EF-Ip
+  Date: 2026-12-03
+
+Model catalog (archived/available variants): onnx_models/models.txt
