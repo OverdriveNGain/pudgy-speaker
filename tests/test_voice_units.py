@@ -469,8 +469,15 @@ class TestFollowupCue(unittest.TestCase):
 # `python3 -m unittest tests.test_voice_units` collecting all of them.
 from tests.test_voice_latency import (  # noqa: E402
     AskWithAckTest, CaptureEndpointTest, FmtTimingTest, NeedsMoreSpeechTest)
+# Stage 1 platform backends (2026-12-03): selection, pinned Linux argv, agent
+# template + mock mode. Kept in its own module so this runner stays readable.
+from tests.test_voice_backends import (  # noqa: E402
+    AgentCommandTest, BackendCheckTest, BackendSelectionTest,
+    DarwinArgvTest, LinuxArgvPinnedTest, SetBackendTest)
 
 # Referenced so pyflakes stays clean; unittest collects them because they are
 # bound in this module's namespace (that is what loadTestsFromModule scans).
 _EXTRA_TEST_CASES = (NeedsMoreSpeechTest, FmtTimingTest, AskWithAckTest,
-                     CaptureEndpointTest)
+                     CaptureEndpointTest, BackendSelectionTest,
+                     LinuxArgvPinnedTest, DarwinArgvTest, BackendCheckTest,
+                     SetBackendTest, AgentCommandTest)

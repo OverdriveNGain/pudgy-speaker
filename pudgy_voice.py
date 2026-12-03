@@ -18,11 +18,16 @@ so the next latency change is measurable instead of argued about.
 Every ALSA call runs through `sg audio -c ...` (the unit needs no Group=audio).
 
 Usage:
-  pudgy_voice.py run                 # main loop (logs to <repo>/state/voice/listen.log)
+  pudgy_voice.py                     # interactive dev dashboard (laptop)
+  pudgy_voice.py --headless          # plain loop (the server unit's mode)
+  pudgy_voice.py run                 # alias for --headless
   pudgy_voice.py run --once          # one wake->reply cycle, bounded by --seconds
   pudgy_voice.py record --seconds 4  # mic level + transcript check
   pudgy_voice.py say "text"          # TTS out only
   pudgy_voice.py chime               # regenerate + play the chimes
+
+Audio goes through pv_backends (Linux ALSA via `sg audio`, macOS
+avfoundation/afplay), so the same loop runs on the server and a MacBook.
 """
 from __future__ import annotations
 
@@ -33,6 +38,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -42,6 +48,9 @@ import time
 import wave
 from collections import deque
 from typing import NamedTuple
+
+import pv_backends
+from pv_backends import BackendError
 
 # Everything runtime lives inside this repo; `state/` is gitignored.
 REPO = os.path.dirname(os.path.abspath(__file__))
@@ -174,14 +183,21 @@ def log(msg: str) -> None:
         fh.write(line + "\n")
 
 
-def alsa(cmd: str) -> list[str]:
-    return ["sg", "audio", "-c", cmd]
+# The audio seam (2026-12-03). Every ALSA/sg/avfoundation literal lives in
+# pv_backends.py; the tests override BACKEND so no device is ever touched.
+BACKEND: pv_backends.AudioBackend = pv_backends.get_backend("linux")
+
+
+def set_backend(backend: pv_backends.AudioBackend) -> pv_backends.AudioBackend:
+    """Install the active audio backend (called once from main())."""
+    global BACKEND
+    BACKEND = backend
+    return backend
 
 
 def open_mic() -> subprocess.Popen:
-    cmd = f"arecord -D {CARD} -f S16_LE -r {RATE} -c 1 -q -t raw"
-    return subprocess.Popen(alsa(cmd), stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, bufsize=0)
+    """Start the platform capture process (raw s16le mono 16k on stdout)."""
+    return BACKEND.capture_proc()
 
 
 class MicBuffer:
@@ -276,33 +292,18 @@ class MicBuffer:
 
 
 def play(path: str, volume: float = 1.0, raw: bool = True) -> int:
-    """Play a wav/mp3 on the M1A. Returns the ffmpeg/aplay exit code.
+    """Play a wav/mp3 through the active backend. Returns the exit code.
 
     Note: very short clips can be swallowed by the hw: device because the
     buffer is not drained before close, so short sounds (chimes) are
-    rendered at 48k stereo and played with aplay, which drains properly.
+    rendered at 48k stereo and played directly, which drains properly.
 
-    raw=False forces the ffmpeg -> alsa path instead (used by the chime; Jeremy
-    2026-12-02: the aplay path was not reliably audible on the M1A while the
-    ffmpeg path always is).
+    raw=False forces the converted path instead (used by the chime; Jeremy
+    2026-12-02: the direct path was not reliably audible on the M1A while the
+    ffmpeg path always is). On macOS this is afplay (with a gain pass when
+    volume != 1.0); see pv_backends.DarwinBackend.
     """
-    wav = path.lower().endswith(".wav")
-    fmt_ok = False
-    if wav:
-        try:
-            with wave.open(path) as w:
-                fmt_ok = (w.getframerate() == 48000 and w.getnchannels() == 2
-                          and w.getsampwidth() == 2)
-        except Exception:
-            fmt_ok = False
-    if fmt_ok and raw:
-        cmd = f"aplay -q -D {CARD} {path}"
-    else:
-        af = f"volume={volume},apad=pad_dur=0.25"
-        cmd = (f"ffmpeg -hide_banner -loglevel error -i {path} -af {af} "
-               f"-f alsa -ar 48000 -ac 2 {CARD}")
-    return subprocess.run(alsa(cmd), stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, timeout=120).returncode
+    return BACKEND.play(path, volume, raw)
 
 
 def ensure_chime(direction: str = "up") -> str:
@@ -609,14 +610,59 @@ def ask_with_ack(text: str, timing: dict[str, float] | None = None) -> str:
     return str(box.get("reply") or "")
 
 
+# Agent command template (2026-12-03): `--agent-cmd` overrides it so a MacBook
+# can point at a different binary/session while developing the UI. {session}
+# and {message} are substituted per call and the whole thing is shlex-split, so
+# a --message value with spaces still arrives as ONE argv token.
+AGENT_CMD = ("openclaw agent --session-key {session} "
+             "--message {message} --json")
+# --mock-agent reply: deterministic, no gateway, no network (dev on a laptop).
+MOCK_AGENT_REPLY = ("Mock agent online. This is a canned development reply, "
+                    "served without contacting the OpenClaw gateway.")
+
+_AGENT_CMD_TEMPLATE = AGENT_CMD
+_MOCK_AGENT = False
+_MOCK_AGENT_LOGGED = False
+
+
+def configure_agent(template: str | None = None,
+                    mock: bool = False) -> None:
+    """Select the agent command / mock mode (called once from main())."""
+    global _AGENT_CMD_TEMPLATE, _MOCK_AGENT
+    if template:
+        _AGENT_CMD_TEMPLATE = template
+    _MOCK_AGENT = bool(mock)
+
+
+def agent_argv(prompt: str, template: str | None = None,
+               session: str | None = None) -> list[str]:
+    """Expand the agent command template into an argv list."""
+    tpl = template or _AGENT_CMD_TEMPLATE
+    key = session or AGENT_KEY
+    argv: list[str] = []
+    for tok in shlex.split(tpl):
+        tok = tok.replace("{session}", key)
+        if "{message}" in tok:
+            tok = tok.replace("{message}", prompt)
+        argv.append(tok)
+    return argv
+
+
 def ask_agent(text: str, timeout: float = 180.0) -> str:
+    global _MOCK_AGENT_LOGGED
     prompt = (
         f"{text}\n\n"
         "[voice device: reply in ENGLISH only, plain text, max 2 short sentences, "
         "no markdown, no emoji, this is read aloud by TTS]"
     )
-    cmd = ["openclaw", "agent", "--session-key", AGENT_KEY,
-           "--message", prompt, "--json"]
+    if _MOCK_AGENT:
+        if not _MOCK_AGENT_LOGGED:
+            _MOCK_AGENT_LOGGED = True
+            log("agent: MOCK MODE active -- replies are canned, the OpenClaw "
+                "gateway is NOT contacted (--mock-agent)")
+        log(f"agent (mock): {text[:120]!r}")
+        return MOCK_AGENT_REPLY
+    cmd = agent_argv(prompt)
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -1144,38 +1190,93 @@ def record(seconds: float = 4.0) -> int:
     """Mic sanity check: capture a few seconds and show level + transcript."""
     os.makedirs(STATE, exist_ok=True)
     wav = os.path.join(STATE, "cmd.wav")
-    subprocess.run(alsa(f"arecord -D {CARD} -f S16_LE -r {RATE} -c 1 "
-                        f"-d {seconds} -q {wav}"), check=True)
-    with wave.open(wav) as w:
-        frames = w.readframes(w.getnframes())
+    want = int(RATE * 2 * seconds)
+    proc = open_mic()
+    buf = bytearray()
+    try:
+        while len(buf) < want:
+            data = proc.stdout.read(min(CHUNK, want - len(buf)))
+            if not data:
+                break
+            buf += data
+    finally:
+        proc.terminate()
+    with wave.open(wav, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(bytes(buf))
+    frames = bytes(buf)
     text = whisper_text(frames)
     db = 20 * math.log10(_level(frames) or 1e-9)
     log(f"record: peak {db:.1f} dBFS | text={text!r}")
     return 0
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Pudgy local voice loop (M1A)")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    p_run = sub.add_parser("run")
+def build_parser() -> argparse.ArgumentParser:
+    """CLI parser. No subcommand at all means "dev dashboard" (2026-12-03).
+
+    The backend/agent flags are on a parent parser so they work both bare
+    (`pudgy_voice.py --mock-agent`) and after the subcommand
+    (`pudgy_voice.py run --mock-agent`).
+    """
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--backend", choices=("linux", "darwin"), default=None,
+                        help="audio backend (default: this platform)")
+    common.add_argument("--device", default=None,
+                        help='input device: macOS avfoundation spec (:0) or "list"')
+    common.add_argument("--agent-cmd", default=None,
+                        help="agent command template with {session} and {message}")
+    common.add_argument("--mock-agent", action="store_true",
+                        help="canned agent replies, no OpenClaw gateway needed")
+    common.add_argument("--headless", action="store_true",
+                        help="plain loop, no terminal dashboard (server mode)")
+    ap = argparse.ArgumentParser(description="Pudgy local voice loop (M1A)",
+                                 parents=[common])
+    sub = ap.add_subparsers(dest="cmd", required=False)
+    p_run = sub.add_parser("run", parents=[common],
+                           help="plain loop (alias for --headless)")
     p_run.add_argument("--seconds", type=float, default=None)
     p_run.add_argument("--once", action="store_true")
-    p_rec = sub.add_parser("record")
+    p_rec = sub.add_parser("record", parents=[common])
     p_rec.add_argument("--seconds", type=float, default=4.0)
-    p_say = sub.add_parser("say")
+    p_say = sub.add_parser("say", parents=[common])
     p_say.add_argument("text")
-    sub.add_parser("chime")
-    args = ap.parse_args()
-    if not shutil.which("sg"):
-        print("sg missing (util-linux)", file=sys.stderr)
+    sub.add_parser("chime", parents=[common])
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    try:
+        backend = set_backend(pv_backends.get_backend(args.backend, args.device))
+    except BackendError as exc:
+        print(f"backend: {exc}", file=sys.stderr)
         return 2
-    if args.cmd == "run":
-        return run(args.seconds, args.once)
+    if args.device == "list":
+        print(f"backend={backend.name} ({backend.describe()})")
+        for line in backend.list_devices():
+            print(line)
+        return 0
+    configure_agent(args.agent_cmd, args.mock_agent)
+    try:
+        backend.check()
+    except BackendError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     if args.cmd == "record":
         return record(args.seconds)
     if args.cmd == "say":
         speak(args.text)
         return 0
+    if args.cmd == "chime":
+        return _play_chimes()
+    if args.cmd == "run":
+        return run(args.seconds, args.once)
+    return run(None, False)
+def _play_chimes() -> int:
+    """The `chime` subcommand: regenerate and play both tones."""
     rc = 0
     for direction in ("down", "up"):
         p = CHIME_DOWN if direction == "down" else CHIME_UP
