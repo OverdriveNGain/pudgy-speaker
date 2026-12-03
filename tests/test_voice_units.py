@@ -183,6 +183,23 @@ class MicBufferTest(unittest.TestCase):
         self._wait_end()
         self.assertGreater(pv._level(self.payload[:pv.CHUNK]), pv.SILENCE_RMS)
 
+    def test_short_reads_are_coalesced_to_chunk_size(self):
+        payload = tone_bytes(0.5)
+        self.assertEqual(len(payload), 4 * pv.CHUNK)
+        stdout = FakeStdout(payload, chunk=340)
+        mic = pv.MicBuffer(FakeProc(stdout)).start()
+        try:
+            deadline = time.time() + 3.0
+            while time.time() < deadline and mic.mark() < len(payload):
+                time.sleep(0.01)
+            self.assertEqual(mic.mark(), len(payload))
+            chunks = list(mic.chunks)
+            self.assertEqual(len(chunks), 4)
+            self.assertTrue(all(len(d) == pv.CHUNK for _, d in chunks))
+            self.assertEqual(mic.blob(0), payload)
+        finally:
+            mic.stop()
+
 
 class MicBufferTrimTest(unittest.TestCase):
     """A tiny keep window must drop old chunks (rolling buffer behaviour)."""

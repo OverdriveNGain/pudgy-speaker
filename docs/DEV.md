@@ -39,7 +39,7 @@ still handles English.
 
 ```bash
 python3 pudgy_voice.py --device list       # ffmpeg avfoundation device table
-python3 pudgy_voice.py --device ":1"       # pick an input (":0" is the default)
+python3 pudgy_voice.py --device ":1"       # pick an input (":default" is the default)
 ```
 
 `--device` is the avfoundation spec: `:N` for the Nth audio input, or

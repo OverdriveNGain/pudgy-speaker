@@ -28,7 +28,7 @@ import wave
 
 RATE = 16000                 # mic sample rate, both platforms
 DEFAULT_CARD = "hw:1,0"      # EMEET OfficeCore M1A on amon-server
-DEFAULT_DARWIN_DEVICE = ":0"  # first avfoundation audio device
+DEFAULT_DARWIN_DEVICE = ":default"  # macOS system default audio input
 MAC_FFMPEG_HINT = ("ffmpeg is required on macOS: brew install ffmpeg "
                    "(then re-run)")
 
@@ -129,8 +129,9 @@ class LinuxBackend(AudioBackend):
 class DarwinBackend(AudioBackend):
     """macOS capture via ffmpeg avfoundation, playback via afplay.
 
-    No sg, no arecord/aplay: `--device` picks the input (default ":0", the
-    first audio device; `--device list` prints what avfoundation offers).
+    No sg, no arecord/aplay: `--device` picks the input (default ":default",
+    macOS system default audio input; `--device list` prints what avfoundation
+    offers).
     """
 
     name = "darwin"
@@ -148,7 +149,9 @@ class DarwinBackend(AudioBackend):
                 "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-"]
 
     def capture_proc(self) -> "subprocess.Popen[bytes]":
-        return subprocess.Popen(self.capture_argv(), stdout=subprocess.PIPE,
+        return subprocess.Popen(self.capture_argv(),
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, bufsize=0)
 
     def play_argv(self, path: str, volume: float = 1.0,
@@ -203,7 +206,7 @@ def get_backend(name: str | None = None,
     """Pick a backend: explicit name, else the running platform.
 
     `name` accepts "linux", "darwin" or None/"auto". `device` is the macOS
-    avfoundation input spec (":0", ":1", or an exact device name with ":N").
+    avfoundation input spec (":default", ":0", ":1", or an exact device name with ":N").
     """
     choice = (name or "auto").lower()
     if choice == "auto":

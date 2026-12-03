@@ -19,6 +19,7 @@ Design rules that matter:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -44,7 +45,7 @@ HELP_LINES = (
     "",
     "  bare run = this dashboard; --headless = the server's plain loop",
     "  --mock-agent answers without the OpenClaw gateway",
-    "  --backend linux|darwin, --device :0 (macOS) / list",
+    "  --backend linux|darwin, --device :default (macOS) / list",
 )
 # Lines worth showing when the log filter is on: the story of a turn.
 KEY_LOG_PREFIXES = ("WAKE", "command", "reply", "timing", "followup",
@@ -247,6 +248,8 @@ def _curses_loop(stdscr) -> int:
         ch = stdscr.getch()
         if ch in (ord("q"), 27, 3):      # q / Esc / Ctrl-C
             ctl.quit = True
+        elif ch == 12:                  # Ctrl-L: full repaint
+            stdscr.clear()
         elif ch in (ord("l"), ord("d"), ord("r"), ord("?")):
             ctl.handle(chr(ch))
         time.sleep(0.1)
@@ -277,7 +280,7 @@ def _ansi_loop() -> int:
         while not ctl.quit:
             size = shutil.get_terminal_size((100, 30))
             frame = ctl.frame(max(40, size.columns), max(10, size.lines))
-            out.write("\x1b[H" + "\n".join(frame) + "\n")
+            out.write("\x1b[H" + "\n".join(frame))
             out.flush()
             key = _read_key(0.1)
             if key in ("q", "\x1b", "\x03"):
@@ -302,6 +305,40 @@ def _ui_loop() -> int:
     return _ansi_loop()
 
 
+@contextlib.contextmanager
+def _mute_stderr():
+    """Silence C-level stderr (fd 2) while the dashboard owns the terminal."""
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    saved = None
+    devnull = None
+    try:
+        saved = os.dup(2)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 2)
+    except OSError:
+        if devnull is not None:
+            os.close(devnull)
+        if saved is not None:
+            os.close(saved)
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            sys.stderr.flush()
+        except Exception:
+            pass
+        try:
+            os.dup2(saved, 2)
+        finally:
+            os.close(saved)
+            os.close(devnull)
+
+
 def main_ui(seconds: float | None = None, once: bool = False) -> int:
     """Loop on a background thread + dashboard on this one (2026-12-03)."""
     stop = threading.Event()
@@ -315,19 +352,20 @@ def main_ui(seconds: float | None = None, once: bool = False) -> int:
 
     th = threading.Thread(target=target, daemon=True, name="voice-loop")
     pv.set_console_log(False)      # the dashboard owns the terminal now
-    th.start()
-    try:
-        _ui_loop()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        # Terminal is restored by curses.wrapper / _ansi_loop before this runs;
-        # the loop is stopped here so the mic is released whatever the exit was.
-        stop.set()
-        pv.STATE.set_phase(pv.PHASE_STOPPING)
-        th.join(timeout=6)
-        pv.terminate_mic()
-        th.join(timeout=2)
-        pv.set_console_log(True)
+    with _mute_stderr():
+        th.start()
+        try:
+            _ui_loop()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            # Terminal is restored by curses.wrapper / _ansi_loop before this runs;
+            # the loop is stopped here so the mic is released whatever the exit was.
+            stop.set()
+            pv.STATE.set_phase(pv.PHASE_STOPPING)
+            th.join(timeout=6)
+            pv.terminate_mic()
+            th.join(timeout=2)
+            pv.set_console_log(True)
     pv.log("dev ui: closed (mic released)")
     return 0

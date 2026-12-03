@@ -280,6 +280,36 @@ class HeadlessIsolationTest(unittest.TestCase):
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(out.stdout.strip(), "42", out.stderr)
 
+    def test_script_invocation_shares_module_state_with_ui(self):
+        """Running pudgy_voice.py as __main__ must share state with pv_ui."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sitecustomize = (
+                "import shutil, sys, types\n"
+                "shutil.which = lambda name: f'/usr/bin/{name}'\n"
+                "mod = types.ModuleType('pv_ui')\n"
+                "def main_ui():\n"
+                "    import pudgy_voice as pv\n"
+                "    print(pv is sys.modules['__main__'], pv.BACKEND.name,\n"
+                "          getattr(pv.BACKEND, 'device', None), pv._MOCK_AGENT)\n"
+                "    return 0\n"
+                "mod.main_ui = main_ui\n"
+                "sys.modules['pv_ui'] = mod\n"
+            )
+            with open(os.path.join(tmpdir, "sitecustomize.py"), "w") as fh:
+                fh.write(sitecustomize)
+            env = os.environ.copy()
+            env["PYTHONPATH"] = (
+                tmpdir + os.pathsep + env["PYTHONPATH"]
+                if env.get("PYTHONPATH") else tmpdir
+            )
+            out = subprocess.run(
+                [sys.executable, os.path.join(REPO, "pudgy_voice.py"),
+                 "--backend", "darwin", "--device", ":2", "--mock-agent"],
+                cwd=REPO, env=env, capture_output=True, text=True, timeout=60,
+            )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "True darwin :2 True", out.stderr)
+
 
 class MainUiLifecycleTest(unittest.TestCase):
     """q / Ctrl-C path: the loop is stopped and the mic is released."""
@@ -331,6 +361,39 @@ class MainUiLifecycleTest(unittest.TestCase):
         pv.terminate_mic = lambda: self.seen.setdefault("mic", True)
         self.assertEqual(pv_ui.main_ui(), 0)
         self.assertTrue(self.seen.get("mic"))
+
+    def test_main_ui_mutes_and_restores_stderr(self):
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".log") as tf:
+            log_path = tf.name
+        code = (
+            "import os, threading, pudgy_voice as pv, pv_ui\n"
+            f"pv.LOG = {log_path!r}\n"
+            "ran = threading.Event()\n"
+            "def fake_run(seconds=None, once=False, stop_event=None):\n"
+            "    os.write(2, b'CT2_NOISE\\n')\n"
+            "    ran.set()\n"
+            "    stop_event.wait(5)\n"
+            "    return 0\n"
+            "def fake_loop():\n"
+            "    ran.wait(5)\n"
+            "    return 0\n"
+            "pv.run = fake_run\n"
+            "pv_ui._ui_loop = fake_loop\n"
+            "pv.terminate_mic = lambda: None\n"
+            "pv_ui.main_ui()\n"
+            "os.write(2, b'STDERR_RESTORED\\n')\n"
+        )
+        try:
+            out = subprocess.run([sys.executable, "-c", code], cwd=REPO,
+                                 capture_output=True, text=True, timeout=60)
+        finally:
+            try:
+                os.unlink(log_path)
+            except OSError:
+                pass
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("CT2_NOISE", out.stderr)
+        self.assertIn("STDERR_RESTORED", out.stderr)
 
 
 if __name__ == "__main__":

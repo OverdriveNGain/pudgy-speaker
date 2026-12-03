@@ -1,5 +1,6 @@
 REPO := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 PY   := /usr/bin/python3
+DEV_PY := $(if $(wildcard $(REPO)/.venv/bin/python),$(REPO)/.venv/bin/python,$(PY))
 UNIT := pudgy-voice.service
 
 .PHONY: run restart status logs chime stop test dev install
@@ -19,16 +20,16 @@ logs:           ## follow the loop log
 	tail -f $(REPO)/state/voice/listen.log
 
 dev:            ## interactive dev dashboard (local; stop the unit first)
-	cd $(REPO) && $(PY) pudgy_voice.py
+	cd $(REPO) && $(DEV_PY) pudgy_voice.py
 
 chime:          ## regenerate + play both chimes (ascending, then descending)
-	$(PY) $(REPO)/pudgy_voice.py chime
+	$(DEV_PY) $(REPO)/pudgy_voice.py chime
 
 stop:
 	systemctl --user stop $(UNIT)
 
 test:           ## hermetic unit tests (no mic, no audio)
-	cd $(REPO) && $(PY) -m unittest tests.test_voice_units -v
+	cd $(REPO) && $(DEV_PY) -m unittest tests.test_voice_units -v
 
 install:        ## install/refresh the systemd user unit from deploy/
 	cp deploy/pudgy-voice.service ~/.config/systemd/user/pudgy-voice.service

@@ -372,10 +372,26 @@ class MicBuffer:
         self.thread.start()
         return self
 
+    def _push(self, data: bytes) -> None:
+        """Append one audio frame to the rolling buffer and update the meter."""
+        with self.cond:
+            self.chunks.append((self.end, data))
+            self.end += len(data)
+            while self.chunks and self.end - self.chunks[0][0] > self.keep:
+                self.chunks.popleft()
+            self.cond.notify_all()
+        # Every mic chunk passes through here, so this is the one place the
+        # dev dashboard's level meter can be fed without extra piping.
+        STATE.observe_level(_level(data))
+
     def _run(self) -> None:
+        pending = bytearray()
         while not self.stopped:
-            data = self.proc.stdout.read(CHUNK)
+            data = self.proc.stdout.read(CHUNK - len(pending))
             if not data:
+                if pending:
+                    self._push(bytes(pending))
+                    pending.clear()
                 if self.proc.poll() is not None:
                     # arecord died: without this the loop would spin forever
                     # "active" but deaf. Mark it so run() can exit and let
@@ -387,15 +403,11 @@ class MicBuffer:
                     return
                 time.sleep(0.05)
                 continue
-            with self.cond:
-                self.chunks.append((self.end, data))
-                self.end += len(data)
-                while self.chunks and self.end - self.chunks[0][0] > self.keep:
-                    self.chunks.popleft()
-                self.cond.notify_all()
-            # Every mic chunk passes through here, so this is the one place the
-            # dev dashboard's level meter can be fed without extra piping.
-            STATE.observe_level(_level(data))
+            pending.extend(data)
+            while len(pending) >= CHUNK:
+                chunk = bytes(pending[:CHUNK])
+                del pending[:CHUNK]
+                self._push(chunk)
 
     def mark(self) -> int:
         """Absolute offset of the newest buffered byte (a 'now' cursor)."""
@@ -1399,7 +1411,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--backend", choices=("linux", "darwin"), default=None,
                         help="audio backend (default: this platform)")
     common.add_argument("--device", default=None,
-                        help='input device: macOS avfoundation spec (:0) or "list"')
+                        help='input device: macOS avfoundation spec (:default) or "list"')
     common.add_argument("--agent-cmd", default=None,
                         help="agent command template with {session} and {message}")
     common.add_argument("--mock-agent", action="store_true",
@@ -1458,6 +1470,7 @@ def _run_dev_ui() -> int:
     Imported lazily so `--headless` / `run` never import curses or pv_ui: the
     server path must stay exactly as it was.
     """
+    sys.modules.setdefault("pudgy_voice", sys.modules[__name__])
     import pv_ui
     return pv_ui.main_ui()
 def _play_chimes() -> int:

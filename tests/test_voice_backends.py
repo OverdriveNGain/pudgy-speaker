@@ -37,7 +37,7 @@ class BackendSelectionTest(unittest.TestCase):
         self.assertEqual(pb.get_backend("darwin", ":2").device, ":2")
         # an empty device falls back to the default, never to "" (ffmpeg would
         # interpret "" as "list devices" and exit)
-        self.assertEqual(pb.get_backend("darwin", "").device, ":0")
+        self.assertEqual(pb.get_backend("darwin", "").device, ":default")
 
     def test_auto_follows_platform(self):
         real = sys.platform
@@ -115,6 +115,22 @@ class DarwinArgvTest(unittest.TestCase):
 
     def test_describe_mentions_the_device(self):
         self.assertIn(":1", self.b.describe())
+
+    def test_capture_proc_detaches_stdin(self):
+        real = pb.subprocess.Popen
+        seen = {}
+
+        def fake_popen(argv, **kwargs):
+            seen["argv"] = argv
+            seen["kwargs"] = kwargs
+            return "PROC"
+
+        pb.subprocess.Popen = fake_popen
+        try:
+            self.assertEqual(self.b.capture_proc(), "PROC")
+        finally:
+            pb.subprocess.Popen = real
+        self.assertIs(seen["kwargs"]["stdin"], pb.subprocess.DEVNULL)
 
 
 class BackendCheckTest(unittest.TestCase):
