@@ -20,6 +20,11 @@ _AFFIRMATIVE_RE = re.compile(
     re.I,
 )
 
+_NEGATIVE_RE = re.compile(
+    r"\b(?:no|nope|nah|not|don'?t|do\s+not|cancel|cancelled|stop|never|abort|wait)\b",
+    re.I,
+)
+
 _BARGE_STOP_RE = re.compile(
     r"\b(?:stop|cancel|quiet|shut up|never\s?mind)\b",
     re.I,
@@ -35,9 +40,11 @@ def is_destructive_command(text: str) -> bool:
 
 
 def is_affirmative(text: str) -> bool:
-    """True when a follow-up response clearly confirms an action."""
+    """True when a follow-up response clearly confirms an action without negation."""
     cleaned = (text or "").strip()
     if not cleaned:
+        return False
+    if _NEGATIVE_RE.search(cleaned) is not None:
         return False
     return _AFFIRMATIVE_RE.search(cleaned) is not None
 

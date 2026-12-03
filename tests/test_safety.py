@@ -42,7 +42,22 @@ def test_affirmative_responses(reply: str) -> None:
     assert is_affirmative(reply)
 
 
-@pytest.mark.parametrize("reply", ["no", "cancel", "don't do that", "", "maybe later"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "no",
+        "cancel",
+        "don't do that",
+        "",
+        "maybe later",
+        "no, okay, cancel",
+        "don't do it",
+        "not sure",
+        "no, don't go ahead",
+        "wait, okay",
+        "never mind, sure",
+    ],
+)
 def test_negative_or_ambiguous_responses_denied(reply: str) -> None:
     assert not is_affirmative(reply)
 

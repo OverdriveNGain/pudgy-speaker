@@ -101,11 +101,13 @@ def capture_command(
     decode_total = 0.0
     extended = False
     decoded = False
+    stopped = False
     text = ""
     bps = settings.bytes_per_second
 
     while True:
         if stop_event is not None and stop_event.is_set():
+            stopped = True
             break
         pairs = mic.next_chunks(cursor)
         if not pairs:
@@ -135,6 +137,9 @@ def capture_command(
             else:
                 silence += step
 
+        if stop_event is not None and stop_event.is_set():
+            stopped = True
+            break
         now = clock()
         if now > deadline or _empty_timeout_reached(
             elapsed=now - started,
@@ -161,7 +166,7 @@ def capture_command(
             continue
         break
 
-    if speech > 0 and not decoded:
+    if speech > 0 and not decoded and not stopped:
         t_dec = perf_clock()
         text = transcriber.transcribe(bytes(audio))
         decode_total += perf_clock() - t_dec
@@ -196,6 +201,8 @@ def open_followup_window(
     perf_clock: Callable[[], float] = time.perf_counter,
 ) -> Capture:
     """Cue, then listen: the follow-up turn's single entry point (2026-12-03)."""
+    if stop_event is not None and stop_event.is_set():
+        return Capture("", 0.0, 0.0, 0.0, False)
     cursor = followup_cue(
         mic,
         chime,

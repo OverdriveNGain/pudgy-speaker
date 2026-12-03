@@ -82,24 +82,73 @@ def run_doctor(
             for label, ok in (("binary", piper_bin_ok), ("model", piper_model_ok))
             if not ok
         ]
-        # On macOS `/usr/bin/say` serves as dev fallback, so treat missing piper as a warning.
-        piper_status: CheckStatus = "warn" if backend.name == "darwin" else "fail"
-        results.append(
-            CheckResult("tts:piper", piper_status, f"missing {', '.join(missing)}")
-        )
+        # On macOS `/usr/bin/say` serves as dev fallback if present.
+        if backend.name == "darwin":
+            say_path = which("say")
+            piper_status: CheckStatus = "warn" if say_path else "fail"
+            fallback_note = (
+                "(macOS say fallback available)" if say_path else "(and macOS say missing)"
+            )
+            detail = f"missing {', '.join(missing)} {fallback_note}"
+        else:
+            piper_status = "fail"
+            detail = f"missing {', '.join(missing)}"
+        results.append(CheckResult("tts:piper", piper_status, detail))
 
     if settings.mock_agent:
         results.append(CheckResult("agent", "ok", "mock mode"))
     else:
-        agent_bin = shlex.split(settings.agent_cmd_template)[0]
-        agent_path = which(agent_bin)
-        results.append(
-            CheckResult(
-                f"bin:{agent_bin}",
-                "ok" if agent_path else "warn",
-                agent_path or "not on PATH (pass --mock-agent for offline dev)",
-            )
-        )
+        try:
+            tokens = shlex.split(settings.agent_cmd_template)
+        except ValueError as exc:
+            results.append(CheckResult("agent", "fail", f"invalid command template: {exc}"))
+        else:
+            if not tokens:
+                results.append(CheckResult("agent", "fail", "agent_cmd_template is empty"))
+            else:
+                agent_bin = tokens[0]
+                agent_path = which(agent_bin)
+                results.append(
+                    CheckResult(
+                        f"bin:{agent_bin}",
+                        "ok" if agent_path else "warn",
+                        agent_path or "not on PATH (pass --mock-agent for offline dev)",
+                    )
+                )
+
+    if settings.vad_model_path is not None:
+        model_ok = settings.vad_model_path.exists()
+        ort_ok = module_exists("onnxruntime")
+        if model_ok and ort_ok:
+            vad_status: CheckStatus = "ok"
+            vad_detail = str(settings.vad_model_path)
+        else:
+            vad_status = "fail"
+            gaps = [
+                label
+                for label, ok in (("model missing", model_ok), ("onnxruntime missing", ort_ok))
+                if not ok
+            ]
+            vad_detail = ", ".join(gaps)
+        results.append(CheckResult("vad:model", vad_status, vad_detail))
+
+    if settings.translate_cmd is not None:
+        try:
+            tr_tokens = shlex.split(settings.translate_cmd)
+        except ValueError as exc:
+            results.append(CheckResult("tts:translate", "fail", f"invalid translate_cmd: {exc}"))
+        else:
+            if not tr_tokens:
+                results.append(CheckResult("tts:translate", "fail", "translate_cmd is empty"))
+            else:
+                tr_path = which(tr_tokens[0])
+                results.append(
+                    CheckResult(
+                        "tts:translate",
+                        "ok" if tr_path else "fail",
+                        tr_path or f"{tr_tokens[0]} not on PATH",
+                    )
+                )
 
     chime_paths = (
         ("up", settings.chime_up_path),

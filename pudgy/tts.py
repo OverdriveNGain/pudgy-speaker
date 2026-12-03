@@ -14,7 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol, cast
 
-from pudgy.backends import AudioBackend
+from pudgy.backends import AudioBackend, PlaybackProcess, terminate_process
 from pudgy.config import Phase, Settings
 from pudgy.logging import VoiceLogger
 from pudgy.state import LoopState
@@ -81,6 +81,7 @@ class Speaker:
         nest_say_loader: Callable[[], NestSayProto | None] | None = None,
         runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
         text_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        popen: Callable[..., PlaybackProcess] | None = None,
         which: Callable[[str], str | None] = shutil.which,
         perf_clock: Callable[[], float] = time.perf_counter,
     ) -> None:
@@ -91,6 +92,7 @@ class Speaker:
         self._nest_say_loader = nest_say_loader
         self._runner = runner or subprocess.run
         self._text_runner = text_runner or subprocess.run
+        self._popen = popen
         self._which = which
         self._perf_clock = perf_clock
 
@@ -240,22 +242,30 @@ class Speaker:
         timing: dict[str, float] | None,
         t_render: float,
         should_stop: Callable[[], bool] | None,
-    ) -> bool:
-        """Render sentence `i+1` concurrently while playing sentence `i`."""
+    ) -> tuple[bool, bool]:
+        """Render sentence `i+1` concurrently while playing sentence `i`.
+
+        Returns `(handled, interrupted)`.
+        """
+        if should_stop is not None and should_stop():
+            return True, True
         tmp = self._settings.state_dir / "parts"
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
         first_wav = tmp / "p0.wav"
         if not self.piper_wav(parts[0], first_wav):
-            return False
+            return False, False
         if timing is not None:
             timing["tts"] = self._perf_clock() - t_render
         t_play = self._perf_clock()
         current_wav: Path | None = first_wav
+        interrupted = False
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
             for idx in range(len(parts)):
                 if should_stop is not None and should_stop():
+                    interrupted = True
                     break
                 if current_wav is None:
                     break
@@ -265,27 +275,31 @@ class Speaker:
                     next_wav = tmp / f"p{idx + 1}.wav"
                     next_future = pool.submit(self.piper_wav, parts[idx + 1], next_wav)
 
-                _, interrupted = self._backend.play_interruptible(
+                _, play_interrupted = self._backend.play_interruptible(
                     str(current_wav),
                     should_stop=should_stop,
                 )
-                if interrupted:
+                if play_interrupted:
                     if next_future is not None:
                         next_future.cancel()
+                    interrupted = True
                     break
                 if next_future is None or next_wav is None:
                     break
                 if _sleep_interruptible(self._settings.sentence_gap, should_stop):
                     next_future.cancel()
+                    interrupted = True
                     break
                 if not next_future.result():
                     self._logger.log(f"speak: sentence {idx + 2} render failed")
                     break
                 current_wav = next_wav
+        finally:
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
 
         if timing is not None:
             timing["play"] = self._perf_clock() - t_play
-        return True
+        return True, interrupted
 
     def _speak_darwin_say(
         self,
@@ -293,21 +307,49 @@ class Speaker:
         spoken: str,
         timing: dict[str, float] | None,
         should_stop: Callable[[], bool] | None,
-    ) -> None:
+    ) -> bool:
         """Dev fallback on macOS using built-in `/usr/bin/say` when Piper is missing."""
         if should_stop is not None and should_stop():
-            return
+            return True
         if timing is not None:
             timing["tts"] = 0.0
         t_play = self._perf_clock()
-        try:
-            self._runner([say_bin, spoken], capture_output=True, timeout=120)
-        except (OSError, subprocess.SubprocessError) as exc:
-            self._logger.log(f"speak: macOS say fallback failed: {exc}")
-            return
+        interrupted = False
+        if should_stop is None:
+            try:
+                self._runner([say_bin, spoken], capture_output=True, timeout=120)
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._logger.log(f"speak: macOS say fallback failed: {exc}")
+                return False
+        else:
+            try:
+                if self._popen is not None:
+                    proc = self._popen(
+                        [say_bin, spoken],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    proc = subprocess.Popen(
+                        [say_bin, spoken],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+            except OSError as exc:
+                self._logger.log(f"speak: macOS say fallback failed: {exc}")
+                return False
+            deadline = time.monotonic() + 120.0
+            while proc.poll() is None:
+                if should_stop() or time.monotonic() > deadline:
+                    terminate_process(proc, timeout=2.0)
+                    interrupted = True
+                    break
+                time.sleep(0.05)
         if timing is not None:
             timing["play"] = self._perf_clock() - t_play
         self._logger.log("speak: macOS say fallback")
+        return interrupted
 
     def speak(
         self,
@@ -315,29 +357,42 @@ class Speaker:
         timing: dict[str, float] | None = None,
         *,
         should_stop: Callable[[], bool] | None = None,
-    ) -> None:
-        """Render and play `text`, pipelining Piper sentences with fallback support."""
+    ) -> bool:
+        """Render and play `text`, pipelining Piper sentences with fallback support.
+
+        Returns True when playback was interrupted early by `should_stop`.
+        """
+        if should_stop is not None and should_stop():
+            return True
         self._settings.state_dir.mkdir(parents=True, exist_ok=True)
         self._state.set_phase(Phase.SPEAK)
         t_render = self._perf_clock()
         nest_say = None if self._settings.translate_cmd else self._load_nest_say()
         spoken = self._translate_if_tagalog(text, nest_say)
+        already_translated = bool(self._settings.translate_cmd) or (nest_say is not None)
 
         parts = split_sentences(spoken)
-        if len(parts) > 1 and self._piper_executable() is not None and self._speak_pipelined(
-            parts, timing, t_render, should_stop
-        ):
-            return
+        if len(parts) > 1 and self._piper_executable() is not None:
+            handled, interrupted = self._speak_pipelined(
+                parts, timing, t_render, should_stop
+            )
+            if handled:
+                return interrupted
 
         primary_wav = self._settings.state_dir / "tts.wav"
         if self.piper_wav(spoken, primary_wav):
             if timing is not None:
                 timing["tts"] = self._perf_clock() - t_render
             t_play = self._perf_clock()
-            self._backend.play_interruptible(str(primary_wav), should_stop=should_stop)
+            _, interrupted = self._backend.play_interruptible(
+                str(primary_wav), should_stop=should_stop
+            )
             if timing is not None:
                 timing["play"] = self._perf_clock() - t_play
-            return
+            return interrupted
+
+        if should_stop is not None and should_stop():
+            return True
 
         if nest_say is None:
             nest_say = self._load_nest_say()
@@ -345,10 +400,9 @@ class Speaker:
             if self._backend.name == "darwin":
                 say_bin = self._which("say")
                 if say_bin is not None:
-                    self._speak_darwin_say(say_bin, spoken, timing, should_stop)
-                    return
+                    return self._speak_darwin_say(say_bin, spoken, timing, should_stop)
             self._logger.log("speak: piper failed and nest_say unavailable")
-            return
+            return False
 
         media_dir = Path(nest_say.MEDIA_DIR)
         media_dir.mkdir(parents=True, exist_ok=True)
@@ -357,15 +411,22 @@ class Speaker:
         fallback_mp3 = media_dir / f"m1a-{stamp}.mp3"
         try:
             normalized = nest_say.normalize_for_tts(spoken)
-            final_text = self._translate_if_tagalog(normalized, nest_say)
+            final_text = (
+                normalized
+                if already_translated
+                else self._translate_if_tagalog(normalized, nest_say)
+            )
             nest_say.tts(final_text, "tide", str(fallback_wav))
             nest_say.to_mp3(str(fallback_wav), str(fallback_mp3))
             if timing is not None:
                 timing["tts"] = self._perf_clock() - t_render
             t_play = self._perf_clock()
-            self._backend.play_interruptible(str(fallback_mp3), should_stop=should_stop)
+            _, interrupted = self._backend.play_interruptible(
+                str(fallback_mp3), should_stop=should_stop
+            )
             if timing is not None:
                 timing["play"] = self._perf_clock() - t_play
+            return interrupted
         finally:
             for path in (fallback_wav, fallback_mp3):
                 with contextlib.suppress(OSError):

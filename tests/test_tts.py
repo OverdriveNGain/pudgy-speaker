@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import subprocess
+import threading
+import time
 import wave
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from pudgy.backends import DarwinBackend
+from pudgy.backends import DarwinBackend, PlaybackProcess
 from pudgy.config import Phase, Settings
 from pudgy.logging import VoiceLogger
 from pudgy.state import LoopState
@@ -348,3 +350,160 @@ class TestSpeakAndFallback:
         speaker.speak("Kamusta")
         assert loader_calls == 0
         assert rendered_text == [b"How are you?"]
+
+    def test_speak_returns_true_without_running_piper_when_already_stopped(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        fake_bin = tmp_settings.repo_dir / "piper"
+        fake_bin.write_text("", encoding="utf-8")
+        tmp_settings.piper_model_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_settings.piper_model_path.write_bytes(b"onnx")
+        called = False
+
+        def fail_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            nonlocal called
+            called = True
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        speaker = Speaker(
+            tmp_settings,
+            FakeAudioBackend(),
+            state,
+            logger,
+            nest_say_loader=lambda: None,
+            runner=fail_runner,
+            which=lambda name: str(fake_bin) if name == "piper" else None,
+        )
+        assert speaker.speak("First. Second.", should_stop=lambda: True) is True
+        assert called is False
+
+    def test_pipelined_interruption_does_not_wait_for_blocked_sentence_render(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        fake_bin = tmp_settings.repo_dir / "piper"
+        fake_bin.write_text("", encoding="utf-8")
+        tmp_settings.piper_model_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_settings.piper_model_path.write_bytes(b"onnx")
+        release = threading.Event()
+        second_started = threading.Event()
+
+        def slow_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            out = Path(argv[argv.index("--output_file") + 1])
+            if out.name == "p1.wav":
+                second_started.set()
+                release.wait(timeout=5.0)
+            _write_fake_wav(out)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        class _WaitInterruptBackend(FakeAudioBackend):
+            def play_interruptible(
+                self,
+                path: str,
+                *,
+                volume: float = 1.0,
+                raw: bool = True,
+                should_stop: object = None,
+                poll_interval: float = 0.05,
+                timeout: float = 120.0,
+            ) -> tuple[int, bool]:
+                second_started.wait(timeout=1.0)
+                return -15, True
+
+        speaker = Speaker(
+            replace(tmp_settings, sentence_gap=0.0),
+            _WaitInterruptBackend(),
+            state,
+            logger,
+            nest_say_loader=lambda: None,
+            runner=slow_runner,
+            which=lambda name: str(fake_bin) if name == "piper" else None,
+        )
+        t0 = time.monotonic()
+        try:
+            interrupted = speaker.speak(
+                "One. Two.",
+                should_stop=lambda: False,
+            )
+            elapsed = time.monotonic() - t0
+            assert interrupted is True
+            assert elapsed < 0.5
+        finally:
+            release.set()
+
+    def test_darwin_say_fallback_interrupts_when_should_stop_fires(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        polls = 0
+
+        class _StubSayProc(PlaybackProcess):
+            def __init__(self) -> None:
+                self._rc: int | None = None
+                self.terminated = False
+
+            @property
+            def returncode(self) -> int | None:
+                return self._rc
+
+            def poll(self) -> int | None:
+                nonlocal polls
+                polls += 1
+                return self._rc
+
+            def wait(self, timeout: float | None = None) -> int:
+                return self._rc or -15
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._rc = -15
+
+        proc = _StubSayProc()
+
+        speaker = Speaker(
+            tmp_settings,
+            DarwinBackend(),
+            state,
+            logger,
+            nest_say_loader=lambda: None,
+            popen=lambda argv, **kwargs: proc,
+            which=lambda name: "/usr/bin/say" if name == "say" else None,
+        )
+        assert speaker.speak("Long spoken sentence", should_stop=lambda: polls >= 2) is True
+        assert proc.terminated is True
+
+    def test_translate_cmd_with_nest_say_fallback_translates_only_once(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        settings = replace(tmp_settings, translate_cmd="tr-cli {text}")
+        media_dir = settings.state_dir / "media"
+        nest = _FakeNestSay(media_dir, tagalog=True)
+        tr_calls: list[str] = []
+
+        def text_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            tr_calls.append(argv[1])
+            return subprocess.CompletedProcess(argv, 0, "Already translated.", "")
+
+        speaker = Speaker(
+            settings,
+            FakeAudioBackend(),
+            state,
+            logger,
+            nest_say_loader=lambda: nest,
+            text_runner=text_runner,
+            which=lambda _: None,  # force nest_say fallback
+        )
+        speaker.speak("Kamusta ka")
+        assert tr_calls == ["Kamusta ka"]
+        assert nest.translated == []
+        assert nest.tts_inputs == ["Already translated."]

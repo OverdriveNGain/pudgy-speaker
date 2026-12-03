@@ -260,8 +260,9 @@ class Settings:
         toml = _load_toml_overrides(config_path or (root / "pudgy.toml"))
 
         def pick(key: str, env_name: str, default: object) -> object:
-            if env_name in os.environ:
-                return os.environ[env_name]
+            env_val = os.environ.get(env_name)
+            if env_val is not None and env_val != "":
+                return env_val
             if key in toml:
                 return toml[key]
             return default

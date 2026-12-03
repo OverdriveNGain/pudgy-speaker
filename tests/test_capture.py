@@ -289,6 +289,53 @@ class TestCaptureCommand:
         )
         assert aborted.text == ""
 
+    def test_stop_event_mid_speech_skips_whisper_decode(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        settings = replace(tmp_settings, cmd_end_silence=0.5, cmd_max=5.0)
+        stop = threading.Event()
+        tone = tone_bytes(4000 / (16000 * 2), 440)[:4000]
+
+        class _MidStopMic(AudioSource):
+            dead = False
+
+            def __init__(self) -> None:
+                self._cursor = 0
+
+            def mark(self) -> int:
+                return self._cursor
+
+            def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+                pair = (self._cursor, tone)
+                self._cursor += len(tone)
+                stop.set()
+                return [pair]
+
+            def blob(self, start: int, end: int | None = None) -> bytes:
+                return b""
+
+            def wait(self, cursor: int, timeout: float = 0.25) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        tr = FakeTranscriber(["should not run"])
+        cap = capture_command(
+            _MidStopMic(),
+            0,
+            settings=settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+            stop_event=stop,
+        )
+        assert cap.text == ""
+        assert tr.calls == []
+
 
 class TestFollowupCueOrdering:
     def test_up_chime_strictly_precedes_mark_and_capture(
@@ -358,3 +405,24 @@ class TestFollowupCueOrdering:
 
         cursor2 = followup_cue(mic, FakeChimePlayer(rc=1, on_play=just_ok), logger, timing=None)
         assert cursor2 == 0
+
+    def test_open_followup_window_with_stop_event_set_skips_chime(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        stop = threading.Event()
+        stop.set()
+        chime = FakeChimePlayer()
+        cap = open_followup_window(
+            ScriptedMic([]),
+            settings=tmp_settings,
+            chime=chime,
+            transcriber=FakeTranscriber(),
+            state=state,
+            logger=logger,
+            stop_event=stop,
+        )
+        assert cap.text == ""
+        assert chime.played == []

@@ -108,18 +108,19 @@ class TestChimeManager:
             (str(tmp_settings.chime_up_path), tmp_settings.chime_volume, False)
         ]
 
-    def test_regenerate_and_play_all_unlinks_and_plays_down_then_up(
+    def test_regenerate_and_play_all_unlinks_and_plays_down_up_and_ack(
         self,
         tmp_settings: Settings,
         logger: VoiceLogger,
     ) -> None:
-        for d in ("down", "up"):
+        for d in ("down", "up", "ack"):
             direction: ChimeDirection = d
-            p = (
-                tmp_settings.chime_down_path
-                if direction == "down"
-                else tmp_settings.chime_up_path
-            )
+            if direction == "down":
+                p = tmp_settings.chime_down_path
+            elif direction == "up":
+                p = tmp_settings.chime_up_path
+            else:
+                p = tmp_settings.chime_ack_path
             _write_chime_wav(p)
 
         def ok_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
@@ -133,5 +134,6 @@ class TestChimeManager:
         assert [c[0] for c in backend.play_calls] == [
             str(tmp_settings.chime_down_path),
             str(tmp_settings.chime_up_path),
+            str(tmp_settings.chime_ack_path),
         ]
-        assert pauses == [0.4, 0.4]
+        assert pauses == [0.4, 0.4, 0.4]

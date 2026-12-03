@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -58,6 +60,48 @@ class PlaybackProcess(Protocol):
     def terminate(self) -> None: ...
 
 
+def terminate_process(proc: object, *, timeout: float = 2.0) -> None:
+    """Terminate a subprocess (and its POSIX process group when session-isolated)."""
+    popen_cls = subprocess.Popen
+    if isinstance(popen_cls, type) and isinstance(proc, popen_cls):
+        pid = getattr(proc, "pid", None)
+        if os.name == "posix" and isinstance(pid, int) and pid > 0:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                with contextlib.suppress(OSError):
+                    proc.terminate()
+        else:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+        if timeout > 0:
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if os.name == "posix" and isinstance(pid, int) and pid > 0:
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                else:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=0.5)
+        return
+
+    term = getattr(proc, "terminate", None)
+    if callable(term):
+        with contextlib.suppress(OSError):
+            term()
+    if timeout > 0:
+        wait = getattr(proc, "wait", None)
+        if callable(wait):
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                wait(timeout=timeout)
+
+
 class AudioBackend(ABC):
     """The seam: everything the loop needs from an audio device."""
 
@@ -97,6 +141,8 @@ class AudioBackend(ABC):
         """Play audio, terminating early if `should_stop()` becomes True."""
         if should_stop is None:
             return self.play(path, volume, raw), False
+        if should_stop():
+            return -15, True
         proc = self.play_proc(path, volume, raw)
         if proc is None:
             return self.play(path, volume, raw), False
@@ -106,9 +152,7 @@ class AudioBackend(ABC):
             if rc is not None:
                 return rc, False
             if should_stop() or time.monotonic() > deadline:
-                proc.terminate()
-                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    proc.wait(timeout=2.0)
+                terminate_process(proc, timeout=2.0)
                 return -15, True
             time.sleep(poll_interval)
 
@@ -192,6 +236,9 @@ class LinuxBackend(AudioBackend):
     def check(self) -> None:
         if not shutil.which("sg"):
             raise BackendError("sg missing (util-linux)")
+        for tool in ("arecord", "aplay"):
+            if not shutil.which(tool):
+                raise BackendError(f"{tool} missing (alsa-utils)")
 
     def capture_argv(self) -> list[str]:
         card_q = shlex.quote(self.card)
@@ -219,6 +266,7 @@ class LinuxBackend(AudioBackend):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
+            start_new_session=True,
         )
 
     def play_proc(
@@ -231,6 +279,7 @@ class LinuxBackend(AudioBackend):
             self.play_argv(path, volume, raw),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
 
     def play(self, path: str, volume: float = 1.0, raw: bool = True) -> int:
@@ -273,6 +322,8 @@ class DarwinBackend(AudioBackend):
     def check(self) -> None:
         if not shutil.which("ffmpeg"):
             raise BackendError(MAC_FFMPEG_HINT)
+        if not shutil.which("afplay"):
+            raise BackendError("afplay missing (macOS AudioToolbox)")
 
     def capture_argv(self) -> list[str]:
         return [
@@ -300,6 +351,7 @@ class DarwinBackend(AudioBackend):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
+            start_new_session=True,
         )
 
     def play_argv(
@@ -323,6 +375,7 @@ class DarwinBackend(AudioBackend):
             self.play_argv(path, volume, raw),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
 
     def play(self, path: str, volume: float = 1.0, raw: bool = True) -> int:
@@ -379,6 +432,7 @@ def get_backend(
     if choice == "darwin":
         return DarwinBackend(device or DEFAULT_DARWIN_DEVICE, rate=rate)
     if choice == "linux":
-        resolved_card = resolve_alsa_card(card, match=card_match)
+        card_spec = device if (device and device != "list") else card
+        resolved_card = resolve_alsa_card(card_spec, match=card_match)
         return LinuxBackend(card=resolved_card, rate=rate)
     raise BackendError(f"unknown backend {name!r} (linux|darwin)")

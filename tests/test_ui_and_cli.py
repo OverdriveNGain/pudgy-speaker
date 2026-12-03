@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from pudgy import ui as pv_ui
-from pudgy.cli import build_loop
+from pudgy.cli import build_loop, build_parser
 from pudgy.cli import main as cli_main
 from pudgy.config import Phase, Settings
 from pudgy.logging import VoiceLogger
@@ -69,17 +69,30 @@ class TestRender:
         assert "wakes 2" in lines[0]
         assert "q quit" in "\n".join(lines)
 
-        help_text = "\n".join(pv_ui.render(_snapshot(), [], 100, 30, help_on=True))
+        help_lines = pv_ui.render(_snapshot(), [], 100, 30, help_on=True)
+        help_text = "\n".join(help_lines)
         assert "q  quit" in help_text
         assert "--mock-agent" in help_text
+        assert not any(ln.strip().startswith("log") for ln in help_lines)
+
+        short_help = pv_ui.render(_snapshot(), [], 80, 12, help_on=True)
+        assert len(short_help) == 12
+        assert "q quit" in short_help[-1]
 
     def test_log_tail_single_timestamp_and_filter(self) -> None:
-        rows = [(time.time(), "run: started (agent=agent:main:voice)"), (time.time(), "noise line")]
+        rows = [
+            (time.time(), "run: started (agent=agent:main:voice)"),
+            (time.time(), "barge-in: 'stop'"),
+            (time.time(), "safety: confirmed"),
+            (time.time(), "noise line"),
+        ]
         all_lines = pv_ui.format_log_lines(rows, show_all=True)
         key_lines = pv_ui.format_log_lines(rows, show_all=False)
-        assert len(all_lines) == 2
-        assert len(key_lines) == 1
-        assert "run: started" in key_lines[0]
+        assert len(all_lines) == 4
+        assert len(key_lines) == 3
+        assert any("run: started" in ln for ln in key_lines)
+        assert any("barge-in: 'stop'" in ln for ln in key_lines)
+        assert any("safety: confirmed" in ln for ln in key_lines)
 
         out = "\n".join(pv_ui.render(_snapshot(), all_lines, 100, 30))
         for line in out.splitlines():
@@ -262,8 +275,9 @@ class TestCliAndHeadlessIsolation:
                 timing: dict[str, float] | None = None,
                 *,
                 should_stop: Callable[[], bool] | None = None,
-            ) -> None:
+            ) -> bool:
                 seen.append(f"say:{text}")
+                return False
 
         class _StubChimes:
             def regenerate_and_play_all(self) -> int:
@@ -392,10 +406,41 @@ class TestCliAndHeadlessIsolation:
         assert "no log at" in capsys.readouterr().out
 
         log_path = tmp_path / "state" / "listen.log"
+        rotated_path = tmp_path / "state" / "listen.log.1"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_path.write_text("2026-12-03 10:00:00 WAKE: 'Hey Pudgy'\n", encoding="utf-8")
+        rotated_path.write_text("2026-12-03 09:00:00 WAKE: 'Hey Pudgy'\n", encoding="utf-8")
+        log_path.write_text("2026-12-03 10:00:00 WAKE: 'Okay Pudgy'\n", encoding="utf-8")
         assert cli_main(["stats", "--days", "7"]) == 0
-        assert "wakes: 1" in capsys.readouterr().out
+        assert "wakes: 2" in capsys.readouterr().out
+
+        # Flags placed before a subcommand must not be overwritten by subparser defaults.
+        ap = build_parser()
+        pre_run = ap.parse_args(
+            [
+                "--backend",
+                "darwin",
+                "--device",
+                ":1",
+                "--mock-agent",
+                "--barge-in",
+                "--no-confirm-destructive",
+                "run",
+            ]
+        )
+        assert pre_run.backend == "darwin"
+        assert pre_run.device == ":1"
+        assert pre_run.mock_agent is True
+        assert pre_run.barge_in is True
+        assert pre_run.no_confirm_destructive is True
+
+        post_run = ap.parse_args(["run", "--mock-agent", "--barge-in", "--device", ":2"])
+        assert post_run.mock_agent is True
+        assert post_run.barge_in is True
+        assert post_run.device == ":2"
+
+        pre_rec = ap.parse_args(["--device", ":1", "record", "--seconds", "2"])
+        assert pre_rec.device == ":1"
+        assert pre_rec.seconds == 2.0
 
         # doctor runs even when backend.check() fails and reports exit code 1.
         class _BadCheckBackend(FakeAudioBackend):

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
-from pudgy.stats import format_stats, parse_log_stats
+from pudgy.stats import format_stats, iter_log_lines, parse_log_stats
 
 SAMPLE_LOG = [
     "2026-12-01 10:00:00 heard (no wake): 'Old chatter.'\n",
@@ -44,3 +45,28 @@ class TestVoiceStats:
         assert stats.wakes == 3
         assert stats.unwoken == 2
         assert all(msg != "Old chatter." for msg, _ in stats.top_rejected)
+
+    def test_unescapes_repr_reads_rotated_log_and_tracks_safety_barge_in(
+        self, tmp_path: Path
+    ) -> None:
+        rotated = tmp_path / "listen.log.1"
+        current = tmp_path / "listen.log"
+        rotated.write_text(
+            "2026-12-03 08:00:00 heard (no wake): 'don\\'t stop'\n"
+            "2026-12-03 08:01:00 barge-in: 'stop'\n",
+            encoding="utf-8",
+        )
+        current.write_text(
+            "2026-12-03 08:02:00 safety: confirmed\n"
+            "2026-12-03 08:03:00 safety: cancelled ('no')\n",
+            encoding="utf-8",
+        )
+        stats = parse_log_stats(iter_log_lines(current))
+        assert stats.top_rejected == [("don't stop", 1)]
+        assert stats.barge_ins == 1
+        assert stats.safety_confirmed == 1
+        assert stats.safety_cancelled == 1
+        report = format_stats(stats)
+        assert "barge_ins: 1" in report
+        assert "safety_confirmed: 1" in report
+        assert "safety_cancelled: 1" in report

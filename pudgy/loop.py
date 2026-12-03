@@ -20,7 +20,7 @@ from pudgy.audio import (
     save_sample,
     scan_levels,
 )
-from pudgy.backends import AudioBackend, CaptureProcess
+from pudgy.backends import AudioBackend, CaptureProcess, terminate_process
 from pudgy.capture import capture_command, open_followup_window
 from pudgy.config import ChimeDirection, Phase, Settings
 from pudgy.logging import VoiceLogger
@@ -50,7 +50,7 @@ class SpeakerProto(Protocol):
         timing: dict[str, float] | None = None,
         *,
         should_stop: Callable[[], bool] | None = None,
-    ) -> None: ...
+    ) -> bool: ...
 
 
 class AgentProto(Protocol):
@@ -63,6 +63,63 @@ class NotifierProto(Protocol):
     """Heard-but-not-woken notifier interface."""
 
     def notify(self, text: str, speech_seconds: float) -> bool: ...
+
+
+class _BargeInPredicate:
+    """Playback-interruption predicate checking stop_event and optional voice barge-in."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        mic: AudioSource,
+        transcriber: Transcriber,
+        settings: Settings,
+        logger: VoiceLogger,
+        clock: Callable[[], float],
+        stop_event: threading.Event | None,
+    ) -> None:
+        self._enabled = enabled
+        self._mic = mic
+        self._transcriber = transcriber
+        self._settings = settings
+        self._logger = logger
+        self._clock = clock
+        self._stop_event = stop_event
+        self._cursor = mic.mark() if enabled else 0
+        self._voiced_audio = bytearray()
+        self._threshold = max(settings.silence_rms * 3.0, 0.04)
+        self._min_bytes = int(settings.bytes_per_second * 0.35)
+        self._last_check: float | None = None
+        self.triggered: bool = False
+        self.heard: str = ""
+
+    def __call__(self) -> bool:
+        if self._stop_event is not None and self._stop_event.is_set():
+            return True
+        if not self._enabled:
+            return False
+        pairs = self._mic.next_chunks(self._cursor)
+        for off, data in pairs:
+            self._cursor = off + len(data)
+            if pcm_level(data, mode=self._settings.level_mode) > self._threshold:
+                self._voiced_audio.extend(data)
+            else:
+                self._voiced_audio.clear()
+        if len(self._voiced_audio) < self._min_bytes:
+            return False
+        now = self._clock()
+        if self._last_check is not None and now - self._last_check < 0.25:
+            return False
+        self._last_check = now
+        heard = self._transcriber.transcribe(bytes(self._voiced_audio), fast=True)
+        self._voiced_audio.clear()
+        if is_barge_in_stop(heard):
+            self.triggered = True
+            self.heard = heard
+            self._logger.log(f"barge-in: {heard!r}")
+            return True
+        return False
 
 
 class VoiceLoop:
@@ -110,48 +167,23 @@ class VoiceLoop:
             proc = self._mic_proc
         if proc is not None and proc.poll() is None:
             with contextlib.suppress(Exception):
-                proc.terminate()
+                terminate_process(proc, timeout=0.5)
 
     def _make_barge_in_predicate(
         self,
         mic: AudioSource,
         stop_event: threading.Event | None,
-    ) -> Callable[[], bool]:
+    ) -> _BargeInPredicate:
         """Build a playback-interruption predicate checking stop_event and optional barge-in."""
-        if not self.settings.barge_in:
-            return lambda: bool(stop_event is not None and stop_event.is_set())
-
-        cursor = mic.mark()
-        voiced_audio = bytearray()
-        threshold = max(self.settings.silence_rms * 3.0, 0.04)
-        min_bytes = int(self.settings.bytes_per_second * 0.35)
-        last_check = 0.0
-
-        def should_stop() -> bool:
-            nonlocal cursor, last_check
-            if stop_event is not None and stop_event.is_set():
-                return True
-            pairs = mic.next_chunks(cursor)
-            for off, data in pairs:
-                cursor = off + len(data)
-                if pcm_level(data, mode=self.settings.level_mode) > threshold:
-                    voiced_audio.extend(data)
-                else:
-                    voiced_audio.clear()
-            if len(voiced_audio) < min_bytes:
-                return False
-            now = self._clock()
-            if now - last_check < 0.25:
-                return False
-            last_check = now
-            heard = self.transcriber.transcribe(bytes(voiced_audio), fast=True)
-            voiced_audio.clear()
-            if is_barge_in_stop(heard):
-                self.logger.log(f"barge-in: {heard!r}")
-                return True
-            return False
-
-        return should_stop
+        return _BargeInPredicate(
+            enabled=self.settings.barge_in,
+            mic=mic,
+            transcriber=self.transcriber,
+            settings=self.settings,
+            logger=self.logger,
+            clock=self._clock,
+            stop_event=stop_event,
+        )
 
     def _confirm_destructive_turn(
         self,
@@ -162,8 +194,19 @@ class VoiceLoop:
         """Require explicit spoken confirmation before sending destructive commands."""
         if not self.settings.confirm_destructive or not is_destructive_command(turn):
             return True
+
+        def stop_pred() -> bool:
+            return bool(stop_event is not None and stop_event.is_set())
+
+        if stop_pred():
+            return False
         self.logger.log(f"safety: confirmation required for {turn!r}")
-        self.speaker.speak(f"I heard: {turn}. Say yes to confirm.")
+        self.speaker.speak(
+            f"I heard: {speakable(turn)}. Say yes to confirm.",
+            should_stop=stop_pred,
+        )
+        if stop_pred():
+            return False
         cap = open_followup_window(
             mic,
             settings=self.settings,
@@ -175,11 +218,14 @@ class VoiceLoop:
             clock=self._clock,
             perf_clock=self._perf_clock,
         )
+        if stop_pred():
+            return False
         if is_affirmative(cap.text):
             self.logger.log("safety: confirmed")
             return True
         self.logger.log(f"safety: cancelled ({cap.text!r})")
-        self.speaker.speak("Cancelled.")
+        self.state.set_phase(Phase.CANCELLED)
+        self.speaker.speak("Cancelled.", should_stop=stop_pred)
         return False
 
     def _run_conversation(
@@ -205,11 +251,30 @@ class VoiceLoop:
             self.logger.log(f"reply{tag}: {reply[:160]!r}")
             self.state.set_reply(reply, timing)
             spoken = speakable(reply) if reply else ""
+            interrupted = False
+            barge_in_heard = ""
             if spoken:
                 stop_pred = self._make_barge_in_predicate(mic, stop_event)
-                self.speaker.speak(spoken, timing, should_stop=stop_pred)
+                interrupted = self.speaker.speak(spoken, timing, should_stop=stop_pred)
+                if stop_pred.triggered:
+                    barge_in_heard = stop_pred.heard
             self.logger.log(fmt_timing(timing, tag))
             self.state.set_timings(timing)
+            if interrupted:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                barge_cmd = (
+                    strip_wake(barge_in_heard)
+                    if is_wake(barge_in_heard, allow_bare=True)
+                    else ""
+                )
+                if barge_cmd:
+                    self.logger.log(f"barge-in command{tag}: {barge_cmd!r}")
+                    turn = barge_cmd
+                    timing = {}
+                    continue
+                self.logger.log(f"followup skipped{tag}: interrupted")
+                break
             listen = needs_followup(reply)
             self.logger.log(f"followup needed{tag}: {listen}")
             if not listen or (stop_event is not None and stop_event.is_set()):
@@ -274,7 +339,7 @@ class VoiceLoop:
             accurate = self.transcriber.transcribe(segment, fast=False)
             cmd_dec = self._perf_clock() - t_dec
             refined = strip_wake(accurate)
-            if len(refined.split()) >= 2:
+            if refined:
                 command = refined
             self.logger.log(f"command (same breath): {command!r} (dec={cmd_dec:.2f}s)")
             base_timing = {

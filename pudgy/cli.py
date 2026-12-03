@@ -16,7 +16,7 @@ from pudgy.logging import VoiceLogger
 from pudgy.loop import VoiceLoop
 from pudgy.notify import UnwokenNotifier
 from pudgy.state import LoopState
-from pudgy.stats import format_stats, parse_log_stats
+from pudgy.stats import format_stats, iter_log_lines, parse_log_stats
 from pudgy.transcribe import WhisperTranscriber
 from pudgy.tts import Speaker
 
@@ -30,7 +30,7 @@ class CliSpeakerProto(Protocol):
         timing: dict[str, float] | None = None,
         *,
         should_stop: Callable[[], bool] | None = None,
-    ) -> None: ...
+    ) -> bool: ...
 
 
 class CliChimesProto(Protocol):
@@ -65,58 +65,69 @@ class CliLoopProto(Protocol):
     def terminate_mic(self) -> None: ...
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the CLI parser; bare invocation starts the dev dashboard."""
+def _make_common_parser(*, suppress_defaults: bool) -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
+    none_default: object = argparse.SUPPRESS if suppress_defaults else None
+    false_default: object = argparse.SUPPRESS if suppress_defaults else False
     common.add_argument(
         "--backend",
         choices=("linux", "darwin"),
-        default=None,
+        default=none_default,
         help="audio backend (default: this platform)",
     )
     common.add_argument(
         "--device",
-        default=None,
+        default=none_default,
         help='input device: macOS avfoundation spec (:default) or "list"',
     )
     common.add_argument(
         "--agent-cmd",
-        default=None,
+        default=none_default,
         help="agent command template with {session} and {message}",
     )
     common.add_argument(
         "--mock-agent",
         action="store_true",
+        default=false_default,
         help="canned agent replies, no OpenClaw gateway needed",
     )
     common.add_argument(
         "--headless",
         action="store_true",
+        default=false_default,
         help="plain loop, no terminal dashboard (server mode)",
     )
     common.add_argument(
         "--barge-in",
         action="store_true",
-        default=None,
+        default=none_default,
         help="allow interrupting TTS playback with voice stop/wake",
     )
     common.add_argument(
         "--no-confirm-destructive",
         action="store_true",
+        default=false_default,
         help="skip spoken confirmation before destructive commands",
     )
-    ap = argparse.ArgumentParser(description="Pudgy local voice loop (M1A)", parents=[common])
+    return common
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI parser; bare invocation starts the dev dashboard."""
+    root_common = _make_common_parser(suppress_defaults=False)
+    sub_common = _make_common_parser(suppress_defaults=True)
+    ap = argparse.ArgumentParser(description="Pudgy local voice loop (M1A)", parents=[root_common])
     sub = ap.add_subparsers(dest="cmd", required=False)
-    p_run = sub.add_parser("run", parents=[common], help="plain loop (alias for --headless)")
+    p_run = sub.add_parser("run", parents=[sub_common], help="plain loop (alias for --headless)")
     p_run.add_argument("--seconds", type=float, default=None)
     p_run.add_argument("--once", action="store_true")
-    p_rec = sub.add_parser("record", parents=[common])
+    p_rec = sub.add_parser("record", parents=[sub_common])
     p_rec.add_argument("--seconds", type=float, default=4.0)
-    p_say = sub.add_parser("say", parents=[common])
+    p_say = sub.add_parser("say", parents=[sub_common])
     p_say.add_argument("text")
-    sub.add_parser("chime", parents=[common])
-    sub.add_parser("doctor", parents=[common], help="check binaries, models, and audio")
-    p_stats = sub.add_parser("stats", parents=[common], help="summarize listen.log metrics")
+    sub.add_parser("chime", parents=[sub_common])
+    sub.add_parser("doctor", parents=[sub_common], help="check binaries, models, and audio")
+    p_stats = sub.add_parser("stats", parents=[sub_common], help="summarize listen.log metrics")
     p_stats.add_argument("--days", type=int, default=None, help="limit to the last N days")
     return ap
 
@@ -174,11 +185,14 @@ def main(
     cmd = getattr(args, "cmd", None)
 
     if cmd == "stats":
-        if not settings.log_path.exists():
+        rotated_log = settings.log_path.with_name(settings.log_path.name + ".1")
+        if not settings.log_path.exists() and not rotated_log.exists():
             print(f"stats: no log at {settings.log_path}")
             return 0
-        with settings.log_path.open(encoding="utf-8") as fh:
-            stats = parse_log_stats(fh, days=getattr(args, "days", None))
+        stats = parse_log_stats(
+            iter_log_lines(settings.log_path),
+            days=getattr(args, "days", None),
+        )
         print(format_stats(stats))
         return 0
 

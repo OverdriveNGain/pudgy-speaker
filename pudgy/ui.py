@@ -40,6 +40,8 @@ KEY_LOG_PREFIXES: tuple[str, ...] = (
     "timing",
     "followup",
     "notify",
+    "barge-in",
+    "safety",
     "mic:",
     "run:",
     "agent",
@@ -202,13 +204,6 @@ def render(
     if state.last_error:
         body.append(_fit(" error  " + _clip(state.last_error, width - 9), width))
 
-    tail = [_fit(" log" + ("" if show_all else "  [key events]"), width)]
-    log_rows_needed = 4
-    timing = _timing_lines(state.timings, width)
-    room = height - len(body) - 1 - 1 - log_rows_needed
-    timing = timing[: max(0, room)]
-    log_rows = max(0, height - len(body) - 1 - len(timing) - 1)
-
     footer = _fit(
         f" backend {backend}"
         f"  |  wake {wake_model_name}"
@@ -217,15 +212,31 @@ def render(
     )
 
     if help_on:
-        middle = [_fit(" " + ln, width) for ln in HELP_LINES]
-    else:
-        lines = [_fit(ln, width) for ln in list(log_lines)[-log_rows:]] if log_rows else []
-        middle = timing + [" " * width] + lines
+        help_rows = [_fit(" " + ln, width) for ln in HELP_LINES]
+        avail = max(0, height - len(body) - 1)
+        out = body + help_rows[:avail]
+        if len(out) < height - 1:
+            out.extend([" " * width] * (height - 1 - len(out)))
+        out.append(footer)
+        return out[:height]
 
-    out = body + tail + middle + [footer]
-    if len(out) < height:
-        out = out[:-1] + [" " * width] * (height - len(out)) + out[-1:]
-    return out[:height]
+    tail = [_fit(" log" + ("" if show_all else "  [key events]"), width)]
+    log_rows_needed = 4
+    timing = _timing_lines(state.timings, width)
+    room = height - len(body) - 1 - 1 - log_rows_needed
+    timing = timing[: max(0, room)]
+    log_rows = max(0, height - len(body) - 1 - len(timing) - 1)
+
+    lines = [_fit(ln, width) for ln in list(log_lines)[-log_rows:]] if log_rows else []
+    middle = timing + [" " * width] + lines
+
+    content = body + tail + middle
+    if len(content) > height - 1:
+        content = content[: height - 1]
+    elif len(content) < height - 1:
+        content.extend([" " * width] * (height - 1 - len(content)))
+    content.append(footer)
+    return content[:height]
 
 
 def dump_state(state: LoopSnapshot) -> str:
@@ -318,21 +329,45 @@ def _read_key(timeout: float) -> str:
         return ""
 
 
+@contextlib.contextmanager
+def _cbreak_stdin() -> Iterator[None]:
+    """Put interactive tty stdin into cbreak mode for single-keypress ANSI UI."""
+    try:
+        import termios
+        import tty
+
+        if not sys.stdin.isatty():
+            yield
+            return
+        fd = sys.stdin.fileno()
+        old_attrs = termios.tcgetattr(fd)
+    except Exception:
+        yield
+        return
+    try:
+        tty.setcbreak(fd)
+        yield
+    finally:
+        with contextlib.suppress(Exception):
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+
+
 def _ansi_loop(ctl: Controller) -> int:
     out = sys.stdout
     out.write("\x1b[?1049h\x1b[?25l")
     out.flush()
     try:
-        while not ctl.quit:
-            size = shutil.get_terminal_size((100, 30))
-            frame = ctl.frame(max(40, size.columns), max(10, size.lines))
-            out.write("\x1b[H" + "\n".join(frame))
-            out.flush()
-            key = _read_key(0.1)
-            if key in ("q", "\x1b", "\x03"):
-                ctl.quit = True
-            elif key in ("l", "d", "r", "?"):
-                ctl.handle(key)
+        with _cbreak_stdin():
+            while not ctl.quit:
+                size = shutil.get_terminal_size((100, 30))
+                frame = ctl.frame(max(40, size.columns), max(10, size.lines))
+                out.write("\x1b[H" + "\n".join(frame))
+                out.flush()
+                key = _read_key(0.1)
+                if key in ("q", "\x1b", "\x03"):
+                    ctl.quit = True
+                elif key in ("l", "d", "r", "?"):
+                    ctl.handle(key)
     finally:
         out.write("\x1b[?25h\x1b[?1049l")
         out.flush()

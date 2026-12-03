@@ -41,17 +41,53 @@ class TestDoctor:
         assert "[FAIL]" not in report
         assert "3/3 cached" in report
 
-    def test_darwin_missing_piper_is_warn_not_fail(self, tmp_settings: Settings) -> None:
+    def test_darwin_missing_piper_is_warn_when_say_present_else_fail(
+        self, tmp_settings: Settings
+    ) -> None:
         settings = replace(tmp_settings, mock_agent=True)
-        results = run_doctor(
+        results_warn = run_doctor(
             settings,
             DarwinBackend(),
-            which=lambda name: "/opt/homebrew/bin/ffmpeg" if name == "ffmpeg" else None,
+            which=lambda name: f"/usr/bin/{name}" if name in ("ffmpeg", "afplay", "say") else None,
             module_exists=lambda _: True,
         )
-        report, rc = format_doctor_report(results)
+        report, rc = format_doctor_report(results_warn)
         assert rc == 0
         assert "[WARN] tts:piper" in report
+        assert "macOS say fallback available" in report
+
+        results_fail = run_doctor(
+            settings,
+            DarwinBackend(),
+            which=lambda name: f"/usr/bin/{name}" if name in ("ffmpeg", "afplay") else None,
+            module_exists=lambda _: True,
+        )
+        report_fail, rc_fail = format_doctor_report(results_fail)
+        assert rc_fail == 1
+        assert "[FAIL] tts:piper" in report_fail
+
+    def test_doctor_reports_malformed_agent_template_vad_and_translate(
+        self, tmp_settings: Settings
+    ) -> None:
+        vad_path = tmp_settings.repo_dir / "silero.onnx"
+        vad_path.write_bytes(b"vad")
+        settings = replace(
+            tmp_settings,
+            agent_cmd_template='openclaw --msg "unclosed',
+            vad_model_path=vad_path,
+            translate_cmd="tr-bin {text}",
+        )
+        results = run_doctor(
+            settings,
+            FakeAudioBackend(),
+            which=lambda name: None if name == "tr-bin" else f"/usr/bin/{name}",
+            module_exists=lambda m: m != "onnxruntime",
+        )
+        report, rc = format_doctor_report(results)
+        assert rc == 1
+        assert "[FAIL] agent" in report
+        assert "[FAIL] vad:model" in report
+        assert "[FAIL] tts:translate" in report
 
     def test_linux_missing_sg_and_missing_pkg_returns_one(self, tmp_settings: Settings) -> None:
         class _FailBackend(LinuxBackend):

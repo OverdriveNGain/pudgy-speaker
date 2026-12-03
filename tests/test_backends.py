@@ -1,7 +1,9 @@
 """Tests for Linux ALSA and macOS AVFoundation audio backends."""
 from __future__ import annotations
 
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import wave
@@ -20,6 +22,7 @@ from pudgy.backends import (
     get_backend,
     parse_alsa_card,
     resolve_alsa_card,
+    terminate_process,
 )
 from tests.conftest import FakeAudioBackend, FakeProc, FakeStdout
 
@@ -50,6 +53,15 @@ class TestBackendSelection:
     def test_unknown_backend_raises(self) -> None:
         with pytest.raises(BackendError):
             get_backend("windows")
+
+    def test_linux_honors_device_override_except_list(self) -> None:
+        custom = get_backend("linux", "hw:2,0")
+        assert isinstance(custom, LinuxBackend)
+        assert custom.card == "hw:2,0"
+
+        listed = get_backend("linux", "list", card="hw:3,0")
+        assert isinstance(listed, LinuxBackend)
+        assert listed.card == "hw:3,0"
 
 
 class TestLinuxArgvPinned:
@@ -155,17 +167,47 @@ class TestDarwinBackend:
 
 
 class TestBackendChecks:
-    def test_linux_check_raises_when_sg_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_linux_check_raises_when_sg_or_alsa_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setattr(shutil, "which", lambda name: None)
         with pytest.raises(BackendError, match="sg missing"):
             LinuxBackend().check()
 
-    def test_darwin_check_hints_brew(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            shutil,
+            "which",
+            lambda name: "/usr/bin/sg" if name == "sg" else None,
+        )
+        with pytest.raises(BackendError, match="arecord missing"):
+            LinuxBackend().check()
+
+        monkeypatch.setattr(
+            shutil,
+            "which",
+            lambda name: f"/usr/bin/{name}" if name in ("sg", "arecord") else None,
+        )
+        with pytest.raises(BackendError, match="aplay missing"):
+            LinuxBackend().check()
+
+    def test_darwin_check_hints_brew_and_checks_afplay(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setattr(shutil, "which", lambda name: None)
         with pytest.raises(BackendError, match="brew install ffmpeg"):
             DarwinBackend().check()
 
-    def test_darwin_check_passes_with_ffmpeg(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/ffmpeg" if name == "ffmpeg" else None,
+        )
+        with pytest.raises(BackendError, match="afplay missing"):
+            DarwinBackend().check()
+
+    def test_darwin_check_passes_with_ffmpeg_and_afplay(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setattr(shutil, "which", lambda name: f"/opt/homebrew/bin/{name}")
         DarwinBackend().check()
 
@@ -252,3 +294,63 @@ def test_play_interruptible_terminates_on_stop() -> None:
     assert interrupted is True
     assert rc == -15
     assert proc.terminated is True
+
+
+def test_play_interruptible_skips_spawn_if_already_stopped() -> None:
+    spawned = False
+
+    class _CountingBackend(FakeAudioBackend):
+        def play_proc(
+            self,
+            path: str,
+            volume: float = 1.0,
+            raw: bool = True,
+        ) -> PlaybackProcess | None:
+            nonlocal spawned
+            spawned = True
+            return None
+
+    rc, interrupted = _CountingBackend().play_interruptible(
+        "/tmp/x.wav",
+        should_stop=lambda: True,
+    )
+    assert (rc, interrupted) == (-15, True)
+    assert spawned is False
+
+
+def test_linux_procs_start_new_session_and_terminate_process_uses_killpg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_kwargs: list[dict[str, object]] = []
+    fake_proc = FakeProc(FakeStdout(b""))
+
+    def fake_popen(argv: list[str], **kwargs: object) -> FakeProc:
+        seen_kwargs.append(kwargs)
+        return fake_proc
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "Popen", fake_popen)
+        b = LinuxBackend()
+        b.capture_proc()
+        b.play_proc("/tmp/x.wav")
+    assert all(kw.get("start_new_session") is True for kw in seen_kwargs)
+
+    killed: list[tuple[int, int]] = []
+    orig_killpg = os.killpg
+
+    def _record_killpg(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+        orig_killpg(pid, sig)
+
+    monkeypatch.setattr(os, "killpg", _record_killpg)
+    isolated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        start_new_session=True,
+    )
+    try:
+        terminate_process(isolated, timeout=2.0)
+        assert killed and killed[-1] == (isolated.pid, signal.SIGTERM)
+    finally:
+        if isolated.poll() is None:
+            isolated.kill()
+            isolated.wait(timeout=2)

@@ -161,9 +161,9 @@ class ChimeManager:
         *,
         pause: Callable[[float], None] = time.sleep,
     ) -> int:
-        """CLI `chime` subcommand: delete cached down/up wavs, re-render, and play both."""
+        """CLI `chime` subcommand: delete cached down/up/ack wavs, re-render, and play all."""
         rc = 0
-        for direction in ("down", "up"):
+        for direction in ("down", "up", "ack"):
             dir_lit: ChimeDirection = direction
             path = self.path_for(dir_lit)
             if path.exists():

@@ -48,3 +48,16 @@ class TestSettingsOverrides:
         assert s.card == "hw:1,0"
         assert s.level_mode == "peak"
         assert s.min_voice_chunks == 1
+
+    def test_empty_env_var_falls_back_to_toml_or_default(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        (tmp_path / "pudgy.toml").write_text('card = "hw:2,0"\n', encoding="utf-8")
+        monkeypatch.setenv("PUDGY_CARD", "")
+        s = Settings.from_env(tmp_path)
+        assert s.card == "hw:2,0"
+
+        monkeypatch.setenv("PUDGY_LEVEL_MODE", "")
+        assert Settings.from_env(tmp_path).level_mode == "peak"

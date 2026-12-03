@@ -119,12 +119,13 @@ def _make_loop(
             timing: dict[str, float] | None = None,
             *,
             should_stop: Callable[[], bool] | None = None,
-        ) -> None:
+        ) -> bool:
             self._state.set_phase(Phase.SPEAK)
             spoken.append(text)
             if timing is not None:
                 timing["tts"] = 0.01
                 timing["play"] = 0.02
+            return False
 
     speaker = RecordingSpeaker(settings, backend, state, logger)
     replies = list(agent_replies or ["Done."])
@@ -436,8 +437,9 @@ class TestSafetyGuardrailAndProtocols:
                 timing: dict[str, float] | None = None,
                 *,
                 should_stop: Callable[[], bool] | None = None,
-            ) -> None:
+            ) -> bool:
                 spoken.append(text)
+                return False
 
         class _ProtoAgent:
             def ask_with_ack(
@@ -514,10 +516,11 @@ class TestSafetyGuardrailAndProtocols:
                 timing: dict[str, float] | None = None,
                 *,
                 should_stop: Callable[[], bool] | None = None,
-            ) -> None:
+            ) -> bool:
                 spoken.append(text)
                 if "Say yes to confirm" in text:
                     confirm_ready.set()
+                return False
 
         confirm_stdout = _ConfirmMicStdout()
         loop_ok = VoiceLoop(
@@ -583,4 +586,219 @@ class TestSafetyGuardrailAndProtocols:
 
         pred = loop._make_barge_in_predicate(_VoiceBurstMic(), None)
         assert pred() is True
+        assert pred.triggered is True
+        assert pred.heard == "stop"
         assert any("barge-in:" in m for _, m in logger.recent_entries())
+
+    def test_barge_in_stop_skips_followup_chime_even_when_reply_had_question(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        settings = replace(tmp_settings, barge_in=True, confirm_destructive=False)
+        loop, backend, _, _ = _make_loop(
+            settings,
+            logger,
+            state,
+            raw_audio=b"",
+            transcripts=["stop"],
+            agent_replies=["Would you like more info?"],
+        )
+
+        class _BargeStopSpeaker:
+            def speak(
+                self,
+                text: str,
+                timing: dict[str, float] | None = None,
+                *,
+                should_stop: Callable[[], bool] | None = None,
+            ) -> bool:
+                assert should_stop is not None
+                assert should_stop() is True
+                return True
+
+        class _VoiceBurstMic:
+            dead = False
+
+            def __init__(self) -> None:
+                self._cursor = 0
+
+            def mark(self) -> int:
+                return self._cursor
+
+            def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+                if self._cursor > 0:
+                    return []
+                data = tone_bytes(0.5)
+                self._cursor = len(data)
+                return [(0, data)]
+
+            def blob(self, start: int, end: int | None = None) -> bytes:
+                return b""
+
+            def wait(self, cursor: int, timeout: float = 0.25) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        loop.speaker = _BargeStopSpeaker()
+        loop._run_conversation(
+            _VoiceBurstMic(),
+            initial_command="tell me a story",
+            initial_timing={},
+        )
+        played_paths = [p for p, _, _ in backend.play_calls]
+        assert str(settings.chime_up_path) not in played_paths
+        assert any("followup skipped: interrupted" in m for _, m in logger.recent_entries())
+
+    def test_barge_in_wake_command_chains_directly_into_next_turn(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        settings = replace(tmp_settings, barge_in=True, confirm_destructive=False)
+        agent_calls: list[str] = []
+        spoken: list[str] = []
+        loop, _, _, _ = _make_loop(
+            settings,
+            logger,
+            state,
+            raw_audio=b"",
+            transcripts=["hey pudgy what is the weather"],
+        )
+
+        class _TrackingAgent:
+            def ask_with_ack(
+                self,
+                text: str,
+                timing: dict[str, float] | None = None,
+            ) -> str:
+                agent_calls.append(text)
+                return "First answer." if len(agent_calls) == 1 else "Sunny."
+
+        class _BargeWakeSpeaker:
+            def speak(
+                self,
+                text: str,
+                timing: dict[str, float] | None = None,
+                *,
+                should_stop: Callable[[], bool] | None = None,
+            ) -> bool:
+                spoken.append(text)
+                if len(spoken) == 1 and should_stop is not None:
+                    return should_stop()
+                return False
+
+        class _WakeBurstMic:
+            dead = False
+
+            def __init__(self) -> None:
+                self._cursor = 0
+
+            def mark(self) -> int:
+                return self._cursor
+
+            def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+                if self._cursor > 0:
+                    return []
+                data = tone_bytes(0.5)
+                self._cursor = len(data)
+                return [(0, data)]
+
+            def blob(self, start: int, end: int | None = None) -> bytes:
+                return b""
+
+            def wait(self, cursor: int, timeout: float = 0.25) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        loop.agent = _TrackingAgent()
+        loop.speaker = _BargeWakeSpeaker()
+        loop._run_conversation(
+            _WakeBurstMic(),
+            initial_command="tell me a story",
+            initial_timing={},
+        )
+        assert agent_calls == ["tell me a story", "what is the weather"]
+        assert spoken == ["First answer.", "Sunny."]
+
+    def test_stop_event_during_destructive_confirmation_skips_cancelled_speech(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        settings = replace(tmp_settings, confirm_destructive=True, followup_window=0.2)
+        stop = threading.Event()
+        spoken: list[str] = []
+        loop, _, _, _ = _make_loop(settings, logger, state, raw_audio=b"", transcripts=[])
+
+        class _InterruptPromptSpeaker:
+            def speak(
+                self,
+                text: str,
+                timing: dict[str, float] | None = None,
+                *,
+                should_stop: Callable[[], bool] | None = None,
+            ) -> bool:
+                spoken.append(text)
+                stop.set()
+                return True
+
+        class _IdleMic:
+            dead = False
+
+            def mark(self) -> int:
+                return 0
+
+            def next_chunks(self, cursor: int) -> list[tuple[int, bytes]]:
+                return []
+
+            def blob(self, start: int, end: int | None = None) -> bytes:
+                return b""
+
+            def wait(self, cursor: int, timeout: float = 0.25) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        loop.speaker = _InterruptPromptSpeaker()
+        confirmed = loop._confirm_destructive_turn(_IdleMic(), "delete everything", stop)
+        assert confirmed is False
+        assert len(spoken) == 1
+        assert "Cancelled." not in spoken
+
+    def test_same_breath_uses_single_word_refined_transcript(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        settings = replace(tmp_settings, seg_end_silence=0.25)
+        agent_calls: list[str] = []
+        loop, _, _, _ = _make_loop(
+            settings,
+            logger,
+            state,
+            raw_audio=_speech_then_silence(),
+            transcripts=["Hey Pudgy stop it", "Hey Pudgy stop"],
+        )
+
+        class _CaptureAgent:
+            def ask_with_ack(
+                self,
+                text: str,
+                timing: dict[str, float] | None = None,
+            ) -> str:
+                agent_calls.append(text)
+                return "Stopped."
+
+        loop.agent = _CaptureAgent()
+        assert loop.run(seconds=0.35) == 0
+        assert agent_calls == ["stop"]

@@ -21,8 +21,14 @@ MOCK_AGENT_REPLY: str = (
 
 def build_agent_argv(prompt: str, *, template: str, session: str) -> list[str]:
     """Expand the agent command template into an argv list, keeping `{message}` intact."""
+    try:
+        tokens = shlex.split(template)
+    except ValueError as exc:
+        raise ValueError(f"invalid agent_cmd_template: {exc}") from exc
+    if not tokens:
+        raise ValueError("agent_cmd_template is empty")
     argv: list[str] = []
-    for tok in shlex.split(template):
+    for tok in tokens:
         tok = tok.replace("{session}", session)
         if "{message}" in tok:
             tok = tok.replace("{message}", prompt)
@@ -68,11 +74,15 @@ class AgentClient:
             self._logger.log(f"agent (mock): {text[:120]!r}")
             return MOCK_AGENT_REPLY
 
-        cmd = build_agent_argv(
-            prompt,
-            template=self._settings.agent_cmd_template,
-            session=self._settings.agent_key,
-        )
+        try:
+            cmd = build_agent_argv(
+                prompt,
+                template=self._settings.agent_cmd_template,
+                session=self._settings.agent_key,
+            )
+        except ValueError as exc:
+            self._logger.log(f"agent: invalid command template: {exc}")
+            return "Sorry, something went wrong."
         effective_timeout = self._settings.agent_timeout if timeout is None else timeout
         try:
             res = self._runner(

@@ -39,6 +39,26 @@ class TestBuildAgentArgv:
         )
         assert argv == ["myagent", "--s", "agent:dev", "--text", "hi"]
 
+    @pytest.mark.parametrize("bad_template", ["", "   ", 'openclaw --message "unclosed'])
+    def test_malformed_or_empty_template_raises_and_ask_guards_it(
+        self,
+        bad_template: str,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        with pytest.raises(ValueError):
+            build_agent_argv("hi", template=bad_template, session="s")
+        client = AgentClient(
+            replace(tmp_settings, agent_cmd_template=bad_template),
+            FakeChimePlayer(),
+            state,
+            logger,
+            runner=lambda *a, **k: pytest.fail("should not invoke runner"),
+        )
+        assert client.ask("hi") == "Sorry, something went wrong."
+        assert any("invalid command template" in m for _, m in logger.recent_entries())
+
 
 class TestAgentClientAsk:
     def test_mock_agent_never_runs_subprocess(
