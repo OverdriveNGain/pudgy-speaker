@@ -70,7 +70,7 @@ class TestSettingsOverrides:
         defaults = Settings.from_env(tmp_path)
         assert defaults.vad_enabled is True
         assert defaults.vad_threshold == 0.5
-        assert defaults.wake_threshold == 0.45
+        assert defaults.wake_threshold == 0.65
         assert defaults.wake_active is None
         assert defaults.wake_dir == tmp_path / "state" / "voice" / "wake"
         assert defaults.models_wake_dir == tmp_path / "models" / "wake"

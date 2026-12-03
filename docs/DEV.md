@@ -66,7 +66,7 @@ Common flags work either before or after a subcommand:
 You can also tune settings without editing code via a repo-root `pudgy.toml` (or `PUDGY_*` env vars):
 
 ```toml
-wake_threshold = 0.45   # lower = more sensitive, higher = fewer false alarms
+wake_threshold = 0.65   # lower = more sensitive, higher = fewer false alarms
 vad_enabled = true      # Silero human-voice filter
 barge_in = true
 ```

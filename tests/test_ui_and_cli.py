@@ -143,14 +143,14 @@ class TestRender:
             [],
             100,
             30,
-            wake_threshold=0.45,
+            wake_threshold=0.65,
             vad_enabled=True,
             vad_threshold=0.5,
         )
         wake_row = next(ln for ln in initial if ln.startswith(" wake "))
         words_row = next(ln for ln in initial if ln.startswith(" words "))
         assert "onnx:pudgy_hey_okay_hello" in wake_row
-        assert "thr 0.45" in wake_row
+        assert "thr 0.65" in wake_row
         assert "vad 0.50" in wake_row
         assert "(lower=more sensitive)" in wake_row
         assert "hey pudgy, okay pudgy, hello pudgy" in words_row
@@ -177,12 +177,12 @@ class TestRender:
             [],
             100,
             30,
-            wake_threshold=0.45,
+            wake_threshold=0.65,
             vad_enabled=False,
             vad_threshold=0.5,
         )
         after_row = next(ln for ln in after_wake if ln.startswith(" wake "))
-        assert "thr 0.45" in after_row
+        assert "thr 0.65" in after_row
         assert "last 0.91" in after_row
         assert "vad off" in after_row
 
