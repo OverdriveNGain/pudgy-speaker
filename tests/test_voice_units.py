@@ -273,6 +273,104 @@ class TestNeedsFollowup(unittest.TestCase):
         self.assertFalse(self.pv.needs_followup(""))
 
 
+class TestWakeNameOnly(unittest.TestCase):
+    """Name-only wake acceptance (2026-12-03, review P0-1).
+
+    "Pudgy, remind me ..." must work; a bare name must not.
+    """
+
+    def setUp(self):
+        import pudgy_voice as pv
+        self.pv = pv
+
+    def test_name_then_command_is_accepted(self):
+        self.assertTrue(self.pv.is_wake(
+            "Pudgy remind me to call the dentist", allow_bare=True))
+        self.assertTrue(self.pv.is_wake(
+            "pudgy, what time is the meeting", allow_bare=True))
+
+    def test_bare_name_still_rejected(self):
+        # "Hey Pudgy" is NOT here: it already passes the prefix path (wake, but
+        # an empty command, which the loop treats as "cancelled"). The bare
+        # path must not accept a name with nothing after it.
+        for t in ("Pudgy", "Pudgy?", ""):
+            self.assertFalse(self.pv.is_wake(t, allow_bare=True), t)
+
+    def test_background_speech_without_name_rejected(self):
+        for t in ("Thank you very much.", "remind me to call the dentist",
+                  "what time is it"):
+            self.assertFalse(self.pv.is_wake(t, allow_bare=True), t)
+
+    def test_default_stays_prefix_only(self):
+        # Existing callers/tests keep the strict behaviour.
+        self.assertFalse(self.pv.is_wake("Pudgy remind me to call the dentist"))
+        self.assertTrue(self.pv.is_wake("Hey Pudgy"))
+
+
+class TestNotifyUnwoken(unittest.TestCase):
+    """Heard-but-not-woken Telegram notifier (2026-12-03, review P0-1)."""
+
+    def setUp(self):
+        import pudgy_voice as pv
+        self.pv = pv
+        pv.notify_reset()
+        self._runner = pv._notify_runner
+        self.sent: list[str] = []
+        pv._notify_runner = self._fake
+
+    def tearDown(self):
+        self.pv._notify_runner = self._runner
+        self.pv.notify_reset()
+
+    def _fake(self, msg):
+        self.sent.append(msg)
+        return 0
+
+    def test_fires_on_long_directed_segment(self):
+        ok = self.pv.notify_unwoken(
+            "Pudgy, remind me to call the dentist", 3.4)
+        self.assertTrue(ok)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("remind me to call the dentist", self.sent[0])
+        self.assertIn("no wake word", self.sent[0])
+
+    def test_action_phrase_without_name_still_fires(self):
+        self.assertTrue(self.pv.notify_unwoken("set a timer for noon", 3.0))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_short_segment_does_not_fire(self):
+        self.assertFalse(self.pv.notify_unwoken("Pudgy remind me", 1.0))
+        self.assertEqual(self.sent, [])
+
+    def test_rate_limit_suppresses_second_message(self):
+        self.assertTrue(self.pv.notify_unwoken("Pudgy, remind me to call", 3.0))
+        self.assertFalse(self.pv.notify_unwoken("Pudgy, set a timer", 3.0))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_duplicate_text_is_dropped_after_rate_window(self):
+        self.assertTrue(self.pv.notify_unwoken("Pudgy, remind me to call", 3.0))
+        self.pv._notify_last -= self.pv.NOTIFY_RATE + 1   # leave the rate window
+        self.assertFalse(self.pv.notify_unwoken("Pudgy, remind me to call", 3.0))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_ordinary_chatter_does_not_fire(self):
+        for t in ("Thank you very much.", "The next hearing is on January 25th."):
+            self.assertFalse(self.pv.notify_unwoken(t, 4.0), t)
+        self.assertEqual(self.sent, [])
+
+    def test_runner_failure_is_swallowed(self):
+        def boom(msg):
+            raise RuntimeError("telegram down")
+        self.pv._notify_runner = boom
+        self.assertTrue(self.pv.notify_unwoken("Pudgy remind me", 3.0))
+
+
+class TestEmptyCaptureCeiling(unittest.TestCase):
+    def test_constant_is_two_seconds(self):
+        import pudgy_voice as pv
+        self.assertEqual(pv.CMD_EMPTY_MAX, 2.0)
+
+
 # The 2026-12-02 latency additions live in their own module (this file was
 # getting long); importing the classes here keeps
 # `python3 -m unittest tests.test_voice_units` collecting all of them.

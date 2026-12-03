@@ -89,11 +89,28 @@ def looks_like_wake_name(word: str) -> bool:
                for target in ("pudgy", "pudge"))
 
 
-def is_wake(text: str) -> bool:
+def is_wake(text: str, allow_bare: bool = False) -> bool:
+    """True when a transcript is addressed to Pudgy.
+
+    Two acceptance paths (Jeremy 2026-12-03, review P0-1):
+      * prefix + name, e.g. "hey pudgy", "okay budgie" -- unchanged.
+      * name only, and ONLY when `allow_bare` is set and there is real speech
+        after the name: "Pudgy, remind me to call the dentist" is a natural way
+        to talk to it, while a bare "Pudgy", "Hey Pudgy" or "Pudgy?" carries no
+        command and stays rejected (that is also what background chatter
+        sounds like). run() passes allow_bare=True for the level-segment wake
+        check only; default False keeps every existing caller/test identical.
+    """
     words = re.findall(r"[a-z']+", text.lower())
-    if not any(w in WAKE_PREFIX for w in words):
+    if any(w in WAKE_PREFIX for w in words) \
+            and any(looks_like_wake_name(w) for w in words):
+        return True
+    if not allow_bare:
         return False
-    return any(looks_like_wake_name(w) for w in words)
+    if not any(looks_like_wake_name(w) for w in words):
+        return False
+    # Word-count rule only: the audio duration after the name is not known here.
+    return len(strip_wake(text).split()) >= 2
 AGENT_KEY = os.environ.get("PUDGY_AGENT_SESSION", "agent:main:voice")
 
 SILENCE_RMS = 0.012     # ~ -38 dBFS
@@ -104,6 +121,12 @@ CMD_MAX = 12.0
 # open up to CMD_END_SILENCE_MAX and re-decodes once (Jeremy 2026-12-02).
 CMD_END_SILENCE = 1.2
 CMD_END_SILENCE_MAX = 2.8
+# 2026-12-03 (review P0-2): with a confirmed wake and nothing said at all, the
+# gate used to hold the mic for 6s before giving up, which reads as frozen
+# hardware (Jeremy: the device looked dead). 2.0s is the ceiling for "nothing
+# said"; the softer "started but trailed off" case is already covered by
+# FOLLOWUP_WINDOW.
+CMD_EMPTY_MAX = 2.0
 # NB: both silence constants are compared against a counter that grows in whole
 # CHUNK steps (0.125s), so the *effective* cut is the first multiple of 0.125 at
 # or above the constant: 0.35 -> 0.375s, 0.30 -> 0.375s, 0.25 -> 0.250s.
@@ -704,7 +727,11 @@ def capture_command(mic: "MicBuffer", start: int, preseed: bytes = b"",
     while True:
         pairs = mic.next_chunks(cursor)
         if not pairs:
-            if not followup and speech == 0 and time.time() - started > 6:
+            if not followup and speech == 0 \
+                    and time.time() - started > CMD_EMPTY_MAX:
+                # Give-up reason logged once (2026-12-03): nothing said at all
+                # after a confirmed wake, so the user knows why the turn died.
+                log(f"command: empty, nothing said within {CMD_EMPTY_MAX:.1f}s")
                 break
             if followup and speech == 0 and time.time() - started > FOLLOWUP_WINDOW:
                 break
@@ -804,6 +831,89 @@ def save_sample(raw: bytes, tag: str) -> None:
         log(f"save_sample failed: {exc}")
 
 
+# --- heard-but-not-woken notifier (Jeremy 2026-12-03, review P0-1) ------------
+# The top failure mode was silence: room speech is transcribed, fails the wake
+# check, and is discarded with zero feedback (2026-12-02: a reminder Jeremy was
+# sure he had created was never made, and it took a day to notice). When a
+# long, clearly-directed segment misses the wake word, push one Telegram line so
+# the miss is visible within seconds.
+NOTIFY_CHAT_ID = "726163413"
+NOTIFY_SCRIPT = os.path.join(WS, "scripts", "telegram_send.py")
+NOTIFY_MIN_SPEECH = 2.5      # shorter blips are not worth a message
+NOTIFY_RATE = 30.0           # at most one notification per 30s
+NOTIFY_DUP_WINDOW = 600.0    # identical text inside 10 min is dropped
+# Action phrases that mean "Jeremy was telling Pudgy to do something".
+UNWOKEN_PHRASES = ("remind me", "set a", "create", "schedule", "what time",
+                   "add a", "cancel")
+UNWOKEN_BODY = ('Pudgy heard this but no wake word was detected, so nothing '
+                'was saved:\n\n"{}"\n\nSay "hey pudgy" first.')
+
+_notify_last = 0.0
+_notify_seen: dict[str, float] = {}
+_notify_runner = None    # tests inject a fake; None -> subprocess.run below
+
+
+def notify_reset() -> None:
+    """Reset notifier state (tests; also handy after a manual restart)."""
+    global _notify_last
+    _notify_last = 0.0
+    _notify_seen.clear()
+
+
+def _notify_send(text: str) -> int:
+    """Deliver one notification; never raises, returns the exit code."""
+    runner = _notify_runner
+    msg = UNWOKEN_BODY.format(text)
+    try:
+        if runner is not None:
+            return int(runner(msg) or 0)
+        proc = subprocess.run([sys.executable, NOTIFY_SCRIPT,
+                               NOTIFY_CHAT_ID, msg],
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, timeout=15)
+        return proc.returncode
+    except Exception as exc:      # a notifier must never kill the voice loop
+        log(f"notify: failed: {exc}")
+        return -1
+
+
+def notify_unwoken(text: str, speech_seconds: float) -> bool:
+    """Send "heard but not woken" once; True when a message was attempted.
+
+    Fires only for real speech (>= NOTIFY_MIN_SPEECH seconds) that either
+    carries the fuzzy wake name or an action phrase, so ordinary room chatter
+    and short blips never message Jeremy. An exact repeat of the same text
+    within NOTIFY_DUP_WINDOW is dropped (a person repeating a sentence after
+    the device ignored it must not double-message), as is anything inside the
+    NOTIFY_RATE window.
+    """
+    global _notify_last
+    text = (text or "").strip()
+    if not text or speech_seconds < NOTIFY_MIN_SPEECH:
+        return False
+    words = re.findall(r"[a-z']+", text.lower())
+    directed = any(looks_like_wake_name(w) for w in words) \
+        or any(p in text.lower() for p in UNWOKEN_PHRASES)
+    if not directed:
+        return False
+    now = time.time()
+    if now - _notify_last < NOTIFY_RATE:
+        log(f"notify: suppressed (rate limit) {text!r}")
+        return False
+    key = " ".join(text.lower().split())
+    last = _notify_seen.get(key)
+    if last is not None and now - last < NOTIFY_DUP_WINDOW:
+        log(f"notify: suppressed (duplicate) {text!r}")
+        return False
+    _notify_last = now
+    _notify_seen[key] = now
+    for old in [k for k, t in _notify_seen.items() if now - t > NOTIFY_DUP_WINDOW]:
+        _notify_seen.pop(old, None)
+    rc = _notify_send(text)
+    log(f"notify: sent rc={rc} speech={speech_seconds:.1f}s text={text!r}")
+    return True
+
+
 def run(seconds: float | None = None, once: bool = False) -> int:
     """Wake-word loop: buffered mic -> whisper -> chime -> command -> reply.
 
@@ -879,6 +989,7 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                     continue
                 seg_end = cursor
                 segment = mic.blob(seg_start, seg_end)
+                seg_speech, _ = _scan_levels(segment)   # for the notifier
                 seg_start = None
                 preroll = []
                 close_s = time.time() - seg_voice_at if seg_voice_at else 0.0
@@ -889,8 +1000,9 @@ def run(seconds: float | None = None, once: bool = False) -> int:
                     continue
                 if time.time() - last_wake < WAKE_COOLDOWN:
                     continue
-                if not is_wake(text):
+                if not is_wake(text, allow_bare=True):
                     log(f"heard (no wake): {text!r}")
+                    notify_unwoken(text, seg_speech)
                     continue
                 try:
                     save_sample(segment, "accept")
