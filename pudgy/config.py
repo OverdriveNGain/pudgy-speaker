@@ -170,7 +170,7 @@ class Settings:
     buffer_seconds: float = 45.0  # rolling mic buffer (transcribe/chime windows live here)
 
     # Chimes & playback keepalive (keeps USB speakerphone amp awake)
-    chime_ver: str = "v6-single-up"  # bump whenever a chime recipe changes
+    chime_ver: str = "v7-short-ack"  # bump whenever a chime recipe changes
     chime_volume: float = 0.6  # -4.5 dB, Jeremy 2026-12-02: 20% perceived quieter
     audio_keepalive: bool = True
     keepalive_dither: int = 1  # 16-bit LSB amplitude (0 = zeros, 1 ~= -90 dBFS)
@@ -178,9 +178,13 @@ class Settings:
     # player failure still opens the window; the cue is a nicety, the turn is not).
     fup_chime_rc_fail: int = -1
 
-    # Whisper models
+    # Whisper models & fast local latency options
     wake_model_name: str = "tiny.en"  # wake check (fast)
     cmd_model_name: str = "base.en"  # command transcription (accurate)
+    cmd_beam_size: int = 1
+    cmd_vad_filter: bool = False
+    piper_warm: bool = True
+    ack_overlap_stt: bool = True
 
     # Capture & follow-up endpointing (+ Smart Turn v3 prosody detector)
     turn_enabled: bool = True
@@ -387,6 +391,16 @@ class Settings:
             ),
             wake_model_name=str(pick("wake_model_name", "PUDGY_WAKE_MODEL", "tiny.en")),
             cmd_model_name=str(pick("cmd_model_name", "PUDGY_CMD_MODEL", "base.en")),
+            cmd_beam_size=max(1, _as_int(pick("cmd_beam_size", "PUDGY_CMD_BEAM_SIZE", 1), 1)),
+            cmd_vad_filter=_as_bool(
+                pick("cmd_vad_filter", "PUDGY_CMD_VAD_FILTER", False),
+                False,
+            ),
+            piper_warm=_as_bool(pick("piper_warm", "PUDGY_PIPER_WARM", True), True),
+            ack_overlap_stt=_as_bool(
+                pick("ack_overlap_stt", "PUDGY_ACK_OVERLAP_STT", True),
+                True,
+            ),
             turn_enabled=_as_bool(pick("turn_enabled", "PUDGY_TURN_ENABLED", True), True),
             turn_threshold=_as_float(pick("turn_threshold", "PUDGY_TURN_THRESHOLD", 0.5), 0.5),
             turn_pause_check=_as_float(

@@ -223,6 +223,10 @@ Precedence: **CLI flags > `PUDGY_*` env vars (non-empty) > optional repo-root `p
 | `keepalive_dither` | `PUDGY_KEEPALIVE_DITHER` | `1` | 16-bit PCM keepalive dither LSBs (`0` = zeros, `1` ≈ −90 dBFS, clamped `0..64`) |
 | `wake_model_name` | `PUDGY_WAKE_MODEL` | `"tiny.en"` | Whisper model for fallback wake pass (`fast=True`) |
 | `cmd_model_name` | `PUDGY_CMD_MODEL` | `"base.en"` | Whisper model for command & follow-up transcription |
+| `cmd_beam_size` | `PUDGY_CMD_BEAM_SIZE` | `1` | Beam size for command Whisper decode (`1` = fastest greedy decode) |
+| `cmd_vad_filter` | `PUDGY_CMD_VAD_FILTER` | `false` | Secondary Whisper VAD pass (disabled by default since Silero already gates capture) |
+| `piper_warm` | `PUDGY_PIPER_WARM` | `true` | Keep a persistent `piper --json-input` process warm in RAM across turns |
+| `ack_overlap_stt` | `PUDGY_ACK_OVERLAP_STT` | `true` | Play the short `ack` chime concurrently with Whisper STT decode |
 | `cmd_end_silence` | `PUDGY_CMD_END_SILENCE` | `1.2` | Trailing silence (s) before command decode |
 | `turn_enabled` | `PUDGY_TURN_ENABLED` | `true` | Enable Smart Turn v3.2 audio prosody/intonation endpointing |
 | `turn_threshold` | `PUDGY_TURN_THRESHOLD` | `0.5` | Smart Turn turn-complete cutoff (`0..1`) |

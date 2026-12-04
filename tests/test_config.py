@@ -117,6 +117,10 @@ class TestSettingsOverrides:
         monkeypatch.setenv("PUDGY_TURN_ENABLED", "true")
         monkeypatch.setenv("PUDGY_TURN_THRESHOLD", "0.75")
         monkeypatch.setenv("PUDGY_TURN_PAUSE_CHECK", "0.60")
+        monkeypatch.setenv("PUDGY_CMD_BEAM_SIZE", "3")
+        monkeypatch.setenv("PUDGY_CMD_VAD_FILTER", "true")
+        monkeypatch.setenv("PUDGY_PIPER_WARM", "false")
+        monkeypatch.setenv("PUDGY_ACK_OVERLAP_STT", "false")
         monkeypatch.setenv("PUDGY_TURN_MODEL", str(tmp_path / "custom-turn.onnx"))
         monkeypatch.setenv("PUDGY_JEV_ENABLED", "true")
         monkeypatch.setenv("PUDGY_JEV_MODEL", "jev-1.14.0")
@@ -133,6 +137,10 @@ class TestSettingsOverrides:
         assert from_env.turn_enabled is True
         assert from_env.turn_threshold == 0.75
         assert from_env.turn_pause_check == 0.60
+        assert from_env.cmd_beam_size == 3
+        assert from_env.cmd_vad_filter is True
+        assert from_env.piper_warm is False
+        assert from_env.ack_overlap_stt is False
         assert from_env.turn_model_path == (tmp_path / "custom-turn.onnx").resolve()
         assert from_env.jev_enabled is True
         assert from_env.jev_model == "jev-1.14.0"

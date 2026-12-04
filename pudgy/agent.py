@@ -122,16 +122,23 @@ class AgentClient:
 
     def ask_with_ack(self, text: str, timing: dict[str, float] | None = None) -> str:
         """Ask the agent in a worker thread while playing the ack chime in parallel."""
-        reply: str | None = None
+        self._state.set_phase(Phase.THINK)
+        if timing is not None and "ack" in timing:
+            # Ack chime already overlapped Whisper STT decode during capture.
+            t0 = self._perf_clock()
+            reply = self.ask(text)
+            timing["agent"] = self._perf_clock() - t0
+            return reply
+
+        reply_box: str | None = None
         error: BaseException | None = None
         agent_s = 0.0
-        self._state.set_phase(Phase.THINK)
 
         def work() -> None:
-            nonlocal reply, error, agent_s
+            nonlocal reply_box, error, agent_s
             t0 = self._perf_clock()
             try:
-                reply = self.ask(text)
+                reply_box = self.ask(text)
             except BaseException as exc:  # re-raised after ack finishes
                 error = exc
             finally:
@@ -156,4 +163,4 @@ class AgentClient:
             timing["ack"] = ack_s
             timing["agent"] = agent_s
             timing["overlap"] = min(ack_s, agent_s)
-        return str(reply or "")
+        return str(reply_box or "")

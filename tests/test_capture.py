@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import replace
 
 from pudgy.audio import AudioSource, SpeechDetectorProto
@@ -653,3 +654,67 @@ class TestTurnAndMultiPauseCapture:
         assert cap3.text == "set a timer for noon"
         assert cap3.extended is True
         assert len(tr3.calls) == 2
+
+    def test_ack_chime_overlaps_stt_and_plays_once_on_extension(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        events: list[str] = []
+
+        class _SlowTranscriber(FakeTranscriber):
+            def transcribe(self, raw: bytes, *, fast: bool = False) -> str:
+                events.append("stt_start")
+                time.sleep(0.06)
+                out = super().transcribe(raw, fast=fast)
+                events.append("stt_end")
+                return out
+
+        def on_play(_dir: ChimeDirection) -> None:
+            events.append("ack_start")
+            time.sleep(0.06)
+            events.append("ack_end")
+
+        tone = tone_bytes(4000 / (16000 * 2), 440)[:4000]
+        silence = b"\x00" * 4000
+        mic = ScriptedMic([tone] * 4 + [silence] * 6 + [tone] * 3)
+        settings = replace(
+            tmp_settings,
+            cmd_min_speech=0.35,
+            cmd_end_silence=0.20,
+            cmd_end_silence_max=0.60,
+            cmd_max=5.0,
+        )
+        tr = _SlowTranscriber(["set a timer for", "set a timer for noon"])
+        chime = FakeChimePlayer(rc=0, on_play=on_play)
+        cap = capture_command(
+            mic,
+            0,
+            settings=settings,
+            transcriber=tr,
+            state=state,
+            logger=logger,
+            ack_chime=chime,
+        )
+        assert cap.text == "set a timer for noon"
+        assert chime.played == ["ack"]  # played only once despite extension!
+        assert cap.ack_seconds is not None and cap.ack_seconds >= 0.05
+        assert cap.ack_overlap is not None and cap.ack_overlap > 0.0
+        assert events.index("ack_start") < events.index("stt_end")
+        assert events.index("stt_start") < events.index("ack_end")
+
+        # Exception inside ack_chime never breaks command capture.
+        bad_chime = FakeChimePlayer(raises=RuntimeError("speaker offline"))
+        cap_err = capture_command(
+            _speech_mic(),
+            0,
+            settings=settings,
+            transcriber=FakeTranscriber(["hello world"]),
+            state=state,
+            logger=logger,
+            ack_chime=bad_chime,
+        )
+        assert cap_err.text == "hello world"
+        assert cap_err.ack_seconds is not None
+        assert any("ack chime failed" in msg for _, msg in logger.recent_entries())

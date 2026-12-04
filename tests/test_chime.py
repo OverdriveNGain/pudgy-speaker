@@ -138,13 +138,14 @@ class TestChimeManager:
         ]
         assert pauses == [0.4, 0.4, 0.4]
 
-    def test_up_chime_is_single_tone_without_echo_repeat(
+    def test_up_chime_is_single_tone_and_ack_is_crisp_double_pip(
         self,
         tmp_settings: Settings,
         logger: VoiceLogger,
     ) -> None:
         mgr = ChimeManager(tmp_settings, FakeAudioBackend(), logger)
-        up_argv = " ".join(mgr.build_ffmpeg_argv("up", tmp_settings.chime_up_path))
-        ack_argv = " ".join(mgr.build_ffmpeg_argv("ack", tmp_settings.chime_ack_path))
-        assert "adelay" not in up_argv
-        assert "adelay" in ack_argv
+        up_argv = mgr.build_ffmpeg_argv("up", tmp_settings.chime_up_path)
+        ack_argv = mgr.build_ffmpeg_argv("ack", tmp_settings.chime_ack_path)
+        assert "adelay" not in " ".join(up_argv)
+        assert "adelay" in " ".join(ack_argv)
+        assert ack_argv[ack_argv.index("-t") + 1] == "0.32"

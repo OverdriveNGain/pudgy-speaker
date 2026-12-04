@@ -395,7 +395,7 @@ class TestPersistentKeepalivePlayback:
         assert scaled is not None
         assert struct.unpack("<2h", scaled[:4]) == (500, -500)
 
-        # Non-48k stereo input delegates to ffmpeg.
+        # Non-48k non-WAV / invalid WAV input delegates to ffmpeg.
         seen_argv: list[list[str]] = []
 
         def fake_run(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[bytes]:
@@ -407,6 +407,32 @@ class TestPersistentKeepalivePlayback:
         mono.write_bytes(b"RIFF")
         assert decode_pcm_48k_stereo(str(mono), volume=0.75) == b"\x01\x00\x02\x00"
         assert seen_argv and "-af" in seen_argv[0] and "volume=0.75" in seen_argv[0]
+
+    def test_decode_pcm_48k_stereo_resamples_piper_22k_mono_in_memory(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        piper_wav = tmp_path / "piper_22k.wav"
+        n_in = 2205  # 0.1s at 22050 Hz
+        frames_in = struct.pack("<h", 1000) * n_in
+        with wave.open(str(piper_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(22050)
+            wf.writeframes(frames_in)
+
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **k: pytest.fail("ffmpeg should not run on 16-bit PCM WAV"),
+        )
+        pcm = decode_pcm_48k_stereo(str(piper_wav), volume=0.5)
+        assert pcm is not None
+        expected_frames = round(n_in * 48000 / 22050)
+        assert len(pcm) == expected_frames * 4  # 16-bit stereo
+        assert struct.unpack("<2h", pcm[:4]) == (500, 500)
+        assert struct.unpack("<2h", pcm[-4:]) == (500, 500)
 
     def test_linux_keepalive_argv_and_persistent_sink_streams_and_interrupts(self) -> None:
         assert LinuxBackend("hw:1,0").keepalive_argv() == [

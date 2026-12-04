@@ -51,7 +51,7 @@ class ChimeManager:
                 "-f",
                 "lavfi",
                 "-i",
-                "sine=frequency=1046:duration=0.18",
+                "sine=frequency=1046:duration=0.10",
                 "-f",
                 "lavfi",
                 "-i",
@@ -59,11 +59,11 @@ class ChimeManager:
             ]
             flt = (
                 "[0]volume=6.0,asplit=2[a][b];"
-                "[a]adelay=0|0[aa];[b]adelay=700|700[bb];"
+                "[a]adelay=0|0[aa];[b]adelay=150|150[bb];"
                 "[aa][bb]amix=inputs=2:duration=longest:dropout_transition=0,"
-                "volume=1.4,apad=pad_dur=0.15[aout]"
+                "volume=1.4,apad=pad_dur=0.05[aout]"
             )
-            dur = "1.0"
+            dur = "0.32"
         elif direction == "down":
             inputs = [
                 "-f",

@@ -1,7 +1,7 @@
 """Tests for typed WhisperTranscriber wrapper."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pudgy.config import Settings
 from pudgy.transcribe import WhisperModelProto, WhisperTranscriber
@@ -76,8 +76,26 @@ class TestWhisperTranscriber:
         assert len(wake_model.calls) == 2
         assert wake_model.calls[0]["beam_size"] == 1
         assert wake_model.calls[0]["vad_filter"] is False
-        assert cmd_model.calls[0]["beam_size"] == 5
-        assert cmd_model.calls[0]["vad_filter"] is True
+        assert cmd_model.calls[0]["beam_size"] == 1
+        assert cmd_model.calls[0]["vad_filter"] is False
+
+    def test_custom_cmd_beam_size_and_vad_filter_override(
+        self,
+        tmp_settings: Settings,
+    ) -> None:
+        models: dict[str, _FakeWhisperModel] = {}
+
+        def factory(name: str) -> WhisperModelProto:
+            m = _FakeWhisperModel(name, "hi")
+            models[name] = m
+            return m
+
+        custom = replace(tmp_settings, cmd_beam_size=5, cmd_vad_filter=True)
+        tr = WhisperTranscriber(custom, model_factory=factory)
+        assert tr.transcribe(tone_bytes(0.5), fast=False) == "hi"
+        cmd_call = models[custom.cmd_model_name].calls[0]
+        assert cmd_call["beam_size"] == 5
+        assert cmd_call["vad_filter"] is True
 
     def test_warm_loads_both_models(self, tmp_settings: Settings) -> None:
         loaded: list[str] = []

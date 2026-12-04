@@ -7,7 +7,7 @@ import time
 import traceback
 import wave
 from collections.abc import Callable
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from pudgy.audio import (
     AudioSource,
@@ -64,6 +64,15 @@ class SpeakerProto(Protocol):
         *,
         should_stop: Callable[[], bool] | None = None,
     ) -> bool: ...
+
+
+@runtime_checkable
+class _LifecycleSpeakerProto(Protocol):
+    """Optional warm-start / teardown hooks on a Speaker implementation."""
+
+    def warm(self) -> bool: ...
+
+    def close(self) -> None: ...
 
 
 class AgentProto(Protocol):
@@ -352,6 +361,7 @@ class VoiceLoop:
                 timing=timing,
                 speech_detector=speech_detector,
                 turn_detector=turn_detector,
+                play_ack_on_decode=self.settings.ack_overlap_stt,
                 stop_event=stop_event,
                 clock=self._clock,
                 perf_clock=self._perf_clock,
@@ -359,6 +369,10 @@ class VoiceLoop:
             turn = cap.text
             cue = timing.get("fup_chime")
             timing = {"cmd": cap.waited, "cmd_dec": cap.decode}
+            if cap.ack_seconds is not None:
+                timing["ack"] = cap.ack_seconds
+                if cap.ack_overlap is not None:
+                    timing["overlap"] = cap.ack_overlap
             if cue is not None:
                 timing["fup_chime"] = cue
             if not turn:
@@ -433,6 +447,7 @@ class VoiceLoop:
                 preseed=pre,
                 speech_detector=speech_detector,
                 turn_detector=turn_detector,
+                ack_chime=self.chimes if self.settings.ack_overlap_stt else None,
                 stop_event=stop_event,
                 clock=self._clock,
                 perf_clock=self._perf_clock,
@@ -445,6 +460,10 @@ class VoiceLoop:
                 "cmd": cap.waited,
                 "cmd_dec": cap.decode,
             }
+            if cap.ack_seconds is not None:
+                base_timing["ack"] = cap.ack_seconds
+                if cap.ack_overlap is not None:
+                    base_timing["overlap"] = cap.ack_overlap
             if not command:
                 if stop_event is not None and stop_event.is_set():
                     self.state.set_phase(Phase.IDLE)
@@ -506,6 +525,7 @@ class VoiceLoop:
             logger=self.logger,
             speech_detector=speech_detector,
             turn_detector=turn_detector,
+            ack_chime=self.chimes if self.settings.ack_overlap_stt else None,
             stop_event=stop_event,
             clock=self._clock,
             perf_clock=self._perf_clock,
@@ -515,6 +535,10 @@ class VoiceLoop:
             "cmd": cap.waited,
             "cmd_dec": cap.decode,
         }
+        if cap.ack_seconds is not None:
+            base_timing["ack"] = cap.ack_seconds
+            if cap.ack_overlap is not None:
+                base_timing["overlap"] = cap.ack_overlap
         if not cap.text:
             if stop_event is not None and stop_event.is_set():
                 self.state.set_phase(Phase.IDLE)
@@ -627,6 +651,9 @@ class VoiceLoop:
         finally:
             self.state.set_stopping(True)
             self.state.set_phase(Phase.STOPPING)
+            if isinstance(self.speaker, _LifecycleSpeakerProto):
+                with contextlib.suppress(Exception):
+                    self.speaker.close()
             with contextlib.suppress(Exception):
                 publisher.stop()
             with contextlib.suppress(Exception):
@@ -641,6 +668,12 @@ class VoiceLoop:
     ) -> int:
         for direction in ("up", "down", "ack"):
             self.chimes.ensure(direction)
+        if isinstance(self.speaker, _LifecycleSpeakerProto):
+            t_tts = self._perf_clock()
+            if self.speaker.warm():
+                self.logger.log(
+                    f"tts: warm piper worker ready in {self._perf_clock() - t_tts:.2f}s"
+                )
 
         speech_detector = self._build_speech_detector()
         wake_spotter = self._build_wake_spotter()

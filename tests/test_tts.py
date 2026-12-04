@@ -1,6 +1,7 @@
 """Tests for Piper TTS synthesis and nest_say Tagalog/DeepSeek fallback."""
 from __future__ import annotations
 
+import json
 import subprocess
 import threading
 import time
@@ -14,7 +15,7 @@ from pudgy.backends import DarwinBackend, PlaybackProcess
 from pudgy.config import Phase, Settings
 from pudgy.logging import VoiceLogger
 from pudgy.state import LoopState
-from pudgy.tts import NestSayProto, Speaker
+from pudgy.tts import NestSayProto, Speaker, _WarmPiperProcProto
 from tests.conftest import FakeAudioBackend
 
 
@@ -507,3 +508,214 @@ class TestSpeakAndFallback:
         assert tr_calls == ["Kamusta ka"]
         assert nest.translated == []
         assert nest.tts_inputs == ["Already translated."]
+
+
+class _FakeWarmPipeStream:
+    def __init__(self, on_line: object) -> None:
+        self._buf = bytearray()
+        self._on_line = on_line
+        self.closed = False
+        self.lines_out: list[bytes] = []
+
+    def write(self, data: bytes, /) -> int:
+        self._buf.extend(data)
+        return len(data)
+
+    def flush(self) -> None:
+        while b"\n" in self._buf:
+            idx = self._buf.index(b"\n")
+            line = bytes(self._buf[: idx + 1])
+            del self._buf[: idx + 1]
+            if callable(self._on_line):
+                resp = self._on_line(line)
+                if isinstance(resp, bytes):
+                    self.lines_out.append(resp)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeWarmStdout:
+    def __init__(self, queue: list[bytes]) -> None:
+        self._queue = queue
+
+    def readline(self) -> bytes:
+        if not self._queue:
+            return b""
+        return self._queue.pop(0)
+
+
+class _FakeWarmProc:
+    def __init__(self, on_request: object) -> None:
+        self._stdout_q: list[bytes] = []
+        self._stdin = _FakeWarmPipeStream(
+            lambda line: on_request(line, self._stdout_q) if callable(on_request) else None
+        )
+        self._stdout = _FakeWarmStdout(self._stdout_q)
+        self.returncode: int | None = None
+        self.terminated = False
+        self.killed = False
+
+    @property
+    def stdin(self) -> _FakeWarmPipeStream:
+        return self._stdin
+
+    @property
+    def stdout(self) -> _FakeWarmStdout:
+        return self._stdout
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0 if self.returncode is None else self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = -15
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+
+class TestWarmPiperWorker:
+    def test_warm_worker_reuses_single_process_and_moves_stdout_wav(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        fake_bin = tmp_settings.repo_dir / "piper"
+        fake_bin.write_text("", encoding="utf-8")
+        tmp_settings.piper_model_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_settings.piper_model_path.write_bytes(b"onnx")
+
+        spawned: list[tuple[list[str], _FakeWarmProc]] = []
+        requests: list[str] = []
+
+        def fake_popen(argv: list[str]) -> _WarmPiperProcProto:
+            def on_req(line: bytes, out_q: list[bytes]) -> None:
+                payload = json.loads(line.decode("utf-8"))
+                requests.append(str(payload["text"]))
+                if len(requests) == 1:
+                    # Simulate writing directly to output_file.
+                    target = Path(str(payload["output_file"]))
+                    _write_fake_wav(target)
+                    out_q.append((str(target) + "\n").encode("utf-8"))
+                else:
+                    # Simulate older piper printing path into --output_dir instead.
+                    alt = tmp_settings.state_dir / "warm_piper" / "alt.wav"
+                    _write_fake_wav(alt)
+                    out_q.append((str(alt) + "\n").encode("utf-8"))
+
+            proc = _FakeWarmProc(on_req)
+            spawned.append((argv, proc))
+            return proc
+
+        speaker = Speaker(
+            tmp_settings,
+            FakeAudioBackend(),
+            state,
+            logger,
+            runner=lambda *a, **k: pytest.fail("one-shot runner should not execute"),
+            piper_popen=fake_popen,
+            which=lambda _: str(fake_bin),
+        )
+        assert speaker.warm() is True
+        wav1 = tmp_settings.state_dir / "w1.wav"
+        wav2 = tmp_settings.state_dir / "w2.wav"
+        assert speaker.piper_wav("First phrase", wav1) is True
+        assert speaker.piper_wav("Second phrase", wav2) is True
+        assert wav1.exists() and wav2.exists()
+        assert len(spawned) == 1
+        assert "--json-input" in spawned[0][0]
+        assert requests == ["First phrase", "Second phrase"]
+        speaker.close()
+        assert spawned[0][1].terminated is True
+
+    def test_incompatible_warm_worker_disables_cleanly_and_falls_back_to_oneshot(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        fake_bin = tmp_settings.repo_dir / "piper"
+        fake_bin.write_text("", encoding="utf-8")
+        tmp_settings.piper_model_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_settings.piper_model_path.write_bytes(b"onnx")
+
+        popens = 0
+        oneshot_calls = 0
+
+        def bad_popen(argv: list[str]) -> _WarmPiperProcProto:
+            nonlocal popens
+            popens += 1
+            return _FakeWarmProc(lambda _line, _q: None)  # immediate EOF
+
+        def ok_runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            nonlocal oneshot_calls
+            oneshot_calls += 1
+            _write_fake_wav(Path(argv[argv.index("--output_file") + 1]))
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        speaker = Speaker(
+            tmp_settings,
+            FakeAudioBackend(),
+            state,
+            logger,
+            runner=ok_runner,
+            piper_popen=bad_popen,
+            which=lambda _: str(fake_bin),
+        )
+        assert speaker.piper_wav("One", tmp_settings.state_dir / "a.wav") is True
+        assert speaker.piper_wav("Two", tmp_settings.state_dir / "b.wav") is True
+        assert popens == 1  # disabled after first failure
+        assert oneshot_calls == 2
+        assert any("warm piper unavailable" in msg for _, msg in logger.recent_entries())
+
+    def test_warm_worker_recovers_once_after_prior_success(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        fake_bin = tmp_settings.repo_dir / "piper"
+        fake_bin.write_text("", encoding="utf-8")
+        tmp_settings.piper_model_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_settings.piper_model_path.write_bytes(b"onnx")
+
+        popens = 0
+        fail_next = False
+
+        def flaky_popen(argv: list[str]) -> _WarmPiperProcProto:
+            nonlocal popens
+            popens += 1
+
+            def on_req(line: bytes, out_q: list[bytes]) -> None:
+                nonlocal fail_next
+                if fail_next:
+                    fail_next = False
+                    return  # EOF triggers single restart
+                payload = json.loads(line.decode("utf-8"))
+                target = Path(str(payload["output_file"]))
+                _write_fake_wav(target)
+                out_q.append((str(target) + "\n").encode("utf-8"))
+
+            return _FakeWarmProc(on_req)
+
+        speaker = Speaker(
+            tmp_settings,
+            FakeAudioBackend(),
+            state,
+            logger,
+            runner=lambda *a, **k: pytest.fail("should recover without one-shot fallback"),
+            piper_popen=flaky_popen,
+            which=lambda _: str(fake_bin),
+        )
+        assert speaker.piper_wav("Initial ok", tmp_settings.state_dir / "o1.wav") is True
+        fail_next = True
+        assert speaker.piper_wav("After restart", tmp_settings.state_dir / "o2.wav") is True
+        assert popens == 2
+        speaker.close()

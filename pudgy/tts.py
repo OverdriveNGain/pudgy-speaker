@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import select
 import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import wave
 from collections.abc import Callable
@@ -68,6 +71,215 @@ def _sleep_interruptible(
         time.sleep(min(step, rem))
 
 
+class _WritableBytesProto(Protocol):
+    def write(self, data: bytes, /) -> object: ...
+
+    def flush(self) -> object: ...
+
+    def close(self) -> object: ...
+
+
+class _ReadableBytesProto(Protocol):
+    def readline(self) -> bytes: ...
+
+
+class _WarmPiperProcProto(Protocol):
+    """Minimal subprocess surface for a persistent `piper --json-input` worker."""
+
+    @property
+    def stdin(self) -> _WritableBytesProto | None: ...
+
+    @property
+    def stdout(self) -> _ReadableBytesProto | None: ...
+
+    def poll(self) -> int | None: ...
+
+    def wait(self, timeout: float | None = None) -> int: ...
+
+    def terminate(self) -> None: ...
+
+    def kill(self) -> None: ...
+
+
+WarmPiperPopen = Callable[[list[str]], _WarmPiperProcProto]
+
+
+def _default_warm_piper_popen(argv: list[str]) -> _WarmPiperProcProto:
+    return subprocess.Popen(
+        argv,
+        bufsize=0,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+class _WarmPiperWorker:
+    """Keeps one `piper --json-input` subprocess warm in RAM to avoid ONNX cold-start."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        logger: VoiceLogger,
+        *,
+        popen: WarmPiperPopen | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._settings = settings
+        self._logger = logger
+        self._popen = popen or _default_warm_piper_popen
+        self._monotonic = monotonic
+        self._lock = threading.Lock()
+        self._proc: _WarmPiperProcProto | None = None
+        self._proc_exe: str | None = None
+        self._read_buf = bytearray()
+        self._disabled = False
+        self._ever_succeeded = False
+
+    def _close_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._proc_exe = None
+        self._read_buf.clear()
+        if proc is None:
+            return
+        if proc.stdin is not None:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        terminate_process(proc, timeout=2.0)
+
+    def _ensure_proc_locked(self, exe: str) -> _WarmPiperProcProto | None:
+        if self._disabled:
+            return None
+        if self._proc is not None and self._proc.poll() is None and self._proc_exe == exe:
+            return self._proc
+        self._close_locked()
+        parts_dir = self._settings.state_dir / "warm_piper"
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        argv = [
+            exe,
+            "--model",
+            str(self._settings.piper_model_path),
+            "--json-input",
+            "--output_dir",
+            str(parts_dir),
+        ]
+        try:
+            proc = self._popen(argv)
+        except OSError as exc:
+            self._logger.log(f"tts: warm piper failed to start ({exc}), disabling warm mode")
+            self._disabled = True
+            return None
+        if proc.stdin is None or proc.stdout is None:
+            terminate_process(proc, timeout=1.0)
+            self._disabled = True
+            return None
+        self._proc = proc
+        self._proc_exe = exe
+        self._read_buf.clear()
+        return proc
+
+    def _read_line_locked(self, proc: _WarmPiperProcProto, timeout: float) -> str | None:
+        stdout = proc.stdout
+        if stdout is None:
+            return None
+        fileno_fn = getattr(stdout, "fileno", None)
+        fd: int | None = None
+        if callable(fileno_fn):
+            try:
+                raw_fd = fileno_fn()
+                if isinstance(raw_fd, int) and raw_fd >= 0:
+                    fd = raw_fd
+            except (OSError, ValueError):
+                fd = None
+        if fd is None:
+            raw_line = stdout.readline()
+            return raw_line.decode("utf-8", errors="replace") if raw_line else None
+
+        deadline = self._monotonic() + max(0.05, timeout)
+        while True:
+            nl_idx = self._read_buf.find(b"\n")
+            if nl_idx != -1:
+                line_bytes = bytes(self._read_buf[: nl_idx + 1])
+                del self._read_buf[: nl_idx + 1]
+                return line_bytes.decode("utf-8", errors="replace")
+            rem = deadline - self._monotonic()
+            if rem <= 0:
+                return None
+            ready, _, _ = select.select([fd], [], [], rem)
+            if not ready:
+                return None
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if not self._read_buf:
+                    return None
+                line_bytes = bytes(self._read_buf)
+                self._read_buf.clear()
+                return line_bytes.decode("utf-8", errors="replace")
+            self._read_buf.extend(chunk)
+
+    def _try_once_locked(self, exe: str, text: str, out_wav: Path, timeout: float) -> bool:
+        proc = self._ensure_proc_locked(exe)
+        if proc is None or proc.stdin is None:
+            return False
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            out_wav.unlink()
+        clean_text = " ".join(text.splitlines()).strip()
+        payload = (
+            json.dumps({"text": clean_text, "output_file": str(out_wav)}) + "\n"
+        ).encode("utf-8")
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+            line = self._read_line_locked(proc, timeout)
+        except OSError:
+            return False
+        if line is None:
+            return False
+        if out_wav.exists() and out_wav.stat().st_size > 1000:
+            return True
+        candidate = line.strip()
+        if candidate:
+            cand_path = Path(candidate)
+            if cand_path.exists() and cand_path.stat().st_size > 1000:
+                if cand_path != out_wav:
+                    os.replace(cand_path, out_wav)
+                return True
+        return False
+
+    def warm(self, exe: str) -> bool:
+        """Spawn the persistent Piper worker early so the voice ONNX stays cached."""
+        with self._lock:
+            return self._ensure_proc_locked(exe) is not None
+
+    def synthesize(self, exe: str, text: str, out_wav: Path, *, timeout: float = 30.0) -> bool:
+        """Render `text` into `out_wav` via the warm worker (with safe one-shot fallback)."""
+        with self._lock:
+            if self._disabled:
+                return False
+            if self._try_once_locked(exe, text, out_wav, timeout):
+                self._ever_succeeded = True
+                return True
+            self._close_locked()
+            if self._ever_succeeded:
+                if self._try_once_locked(exe, text, out_wav, timeout):
+                    return True
+                self._close_locked()
+            else:
+                self._disabled = True
+                self._logger.log(
+                    "tts: warm piper unavailable (--json-input), falling back to one-shot piper"
+                )
+            return False
+
+    def close(self) -> None:
+        """Shut down the persistent Piper worker cleanly."""
+        with self._lock:
+            self._close_locked()
+
+
 class Speaker:
     """Speech synthesizer/player: pipelined Piper primary with optional fallback."""
 
@@ -82,6 +294,7 @@ class Speaker:
         runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
         text_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
         popen: Callable[..., PlaybackProcess] | None = None,
+        piper_popen: WarmPiperPopen | None = None,
         which: Callable[[str], str | None] = shutil.which,
         perf_clock: Callable[[], float] = time.perf_counter,
     ) -> None:
@@ -95,6 +308,24 @@ class Speaker:
         self._popen = popen
         self._which = which
         self._perf_clock = perf_clock
+        use_warm = settings.piper_warm and (runner is None or piper_popen is not None)
+        self._warm_piper: _WarmPiperWorker | None = (
+            _WarmPiperWorker(settings, logger, popen=piper_popen) if use_warm else None
+        )
+
+    def warm(self) -> bool:
+        """Preload the persistent Piper worker if configured and binary/model exist."""
+        if self._warm_piper is None:
+            return False
+        exe = self._piper_executable()
+        if exe is None:
+            return False
+        return self._warm_piper.warm(exe)
+
+    def close(self) -> None:
+        """Release any warm TTS background process."""
+        if self._warm_piper is not None:
+            self._warm_piper.close()
 
     def _load_nest_say(self) -> NestSayProto | None:
         if self._nest_say_loader is not None:
@@ -155,10 +386,12 @@ class Speaker:
         return exe
 
     def piper_wav(self, text: str, out_wav: Path) -> bool:
-        """Render `text` to `out_wav` via local Piper binary. Returns False if unavailable."""
+        """Render `text` to `out_wav` via warm Piper worker or one-shot binary fallback."""
         exe = self._piper_executable()
         if exe is None:
             return False
+        if self._warm_piper is not None and self._warm_piper.synthesize(exe, text, out_wav):
+            return True
         try:
             res = self._runner(
                 [

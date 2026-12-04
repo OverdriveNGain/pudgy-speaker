@@ -33,6 +33,8 @@ class Capture:
     waited: float  # wall seconds from `start` to giving up
     extended: bool  # the endpoint guard held the gate open for a re-decode
     turn_prob: float | None = None
+    ack_seconds: float | None = None
+    ack_overlap: float | None = None
 
 
 def followup_cue(
@@ -88,6 +90,7 @@ def capture_command(
     followup: bool = False,
     speech_detector: SpeechDetectorProto | None = None,
     turn_detector: TurnDetectorProto | None = None,
+    ack_chime: ChimePlayerProto | None = None,
     stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.time,
     perf_clock: Callable[[], float] = time.perf_counter,
@@ -116,6 +119,9 @@ def capture_command(
     ever_extended = False
     turn_checked = False
     turn_prob: float | None = None
+    ack_played = False
+    ack_seconds: float | None = None
+    ack_overlap: float | None = None
     decoded = False
     stopped = False
     text = ""
@@ -199,10 +205,43 @@ def capture_command(
         if silence < gate:
             continue
 
+        ack_started = False
+        ack_thread: threading.Thread | None = None
+        ack_rc = -1
+        ack_s = 0.0
+        if ack_chime is not None and not ack_played and speech > 0:
+            ack_started = True
+            chime_player = ack_chime
+
+            def _play_ack(player: ChimePlayerProto = chime_player) -> None:
+                nonlocal ack_rc, ack_s
+                t_a = perf_clock()
+                try:
+                    ack_rc = player.play("ack")
+                except Exception as exc:
+                    ack_rc = -1
+                    logger.log(f"ack chime failed ({exc})")
+                ack_s = perf_clock() - t_a
+
+            ack_thread = threading.Thread(target=_play_ack, daemon=True, name="pudgy-stt-ack")
+            ack_thread.start()
+
         t_dec = perf_clock()
         text = transcriber.transcribe(bytes(audio)) if speech > 0 else ""
-        decode_total += perf_clock() - t_dec
+        dec_s = perf_clock() - t_dec
+        decode_total += dec_s
         decoded = True
+
+        if ack_thread is not None:
+            ack_thread.join()
+            ack_played = True
+            ack_seconds = ack_s
+            ack_overlap = min(ack_s, dec_s)
+            logger.log(
+                f"ack played (rc={ack_rc}, {int(ack_s * 1000)}ms, "
+                f"stt_overlap={int(ack_overlap * 1000)}ms)"
+            )
+
         if (
             not pause_extended
             and silence < settings.cmd_end_silence_max
@@ -211,6 +250,8 @@ def capture_command(
             pause_extended = True
             ever_extended = True
             gate = settings.cmd_end_silence_max
+            if ack_started:
+                cursor = mic.mark()
             continue
         break
 
@@ -237,7 +278,16 @@ def capture_command(
             f"command: speech={speech:.1f}s peak={db:.1f} dBFS "
             f"dec={decode_total:.2f}s ext={int(ever_extended)}{turn_note} text={text!r}"
         )
-    return Capture(text, speech, decode_total, waited, ever_extended, turn_prob=turn_prob)
+    return Capture(
+        text,
+        speech,
+        decode_total,
+        waited,
+        ever_extended,
+        turn_prob=turn_prob,
+        ack_seconds=ack_seconds,
+        ack_overlap=ack_overlap,
+    )
 
 
 def open_followup_window(
@@ -251,6 +301,7 @@ def open_followup_window(
     timing: dict[str, float] | None = None,
     speech_detector: SpeechDetectorProto | None = None,
     turn_detector: TurnDetectorProto | None = None,
+    play_ack_on_decode: bool = False,
     stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.time,
     perf_clock: Callable[[], float] = time.perf_counter,
@@ -276,6 +327,7 @@ def open_followup_window(
         followup=True,
         speech_detector=speech_detector,
         turn_detector=turn_detector,
+        ack_chime=chime if play_ack_on_decode else None,
         stop_event=stop_event,
         clock=clock,
         perf_clock=perf_clock,

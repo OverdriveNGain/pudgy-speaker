@@ -222,20 +222,66 @@ def make_keepalive_pcm(
     return samples.tobytes()
 
 
+def _decode_pcm_wav_in_memory(path: str, volume: float) -> bytes | None:
+    """Decode and resample a 16-bit PCM WAV directly to 48 kHz stereo PCM via NumPy."""
+    try:
+        with wave.open(path, "rb") as wf:
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            rate = wf.getframerate()
+            comptype = wf.getcomptype()
+            if (
+                sampwidth != PLAYBACK_SAMPWIDTH
+                or comptype != "NONE"
+                or channels not in (1, 2)
+                or rate <= 0
+            ):
+                return None
+            raw = wf.readframes(wf.getnframes())
+    except (OSError, wave.Error, EOFError):
+        return None
+
+    frame_bytes = channels * PLAYBACK_SAMPWIDTH
+    aligned = len(raw) - (len(raw) % frame_bytes)
+    raw = raw[:aligned]
+    if not raw:
+        return b""
+
+    if rate == PLAYBACK_RATE and channels == PLAYBACK_CHANNELS:
+        if volume == 1.0:
+            return raw
+        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) * float(volume)
+        return bytes(np.clip(np.rint(arr), -32768.0, 32767.0).astype(np.int16).tobytes())
+
+    n_frames = len(raw) // frame_bytes
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32).reshape(n_frames, channels)
+    if rate != PLAYBACK_RATE:
+        out_frames = max(1, int(round(n_frames * PLAYBACK_RATE / rate)))
+        if n_frames == 1:
+            resampled = np.repeat(samples, out_frames, axis=0)
+        else:
+            x_old = np.linspace(0.0, float(n_frames - 1), num=n_frames, dtype=np.float64)
+            x_new = np.linspace(0.0, float(n_frames - 1), num=out_frames, dtype=np.float64)
+            resampled = np.empty((out_frames, channels), dtype=np.float32)
+            for ch in range(channels):
+                resampled[:, ch] = np.interp(x_new, x_old, samples[:, ch]).astype(np.float32)
+    else:
+        resampled = samples
+
+    if channels == 1:
+        ch0 = resampled[:, 0]
+        resampled = np.column_stack((ch0, ch0))
+
+    if volume != 1.0:
+        resampled = resampled * float(volume)
+    return bytes(np.clip(np.rint(resampled), -32768.0, 32767.0).astype(np.int16).tobytes())
+
+
 def decode_pcm_48k_stereo(path: str, volume: float = 1.0) -> bytes | None:
-    """Decode `path` to 48 kHz stereo s16le PCM, reading 48k stereo WAVs directly."""
-    if _wav_is_48k_stereo(path):
-        try:
-            with wave.open(path, "rb") as wf:
-                raw = wf.readframes(wf.getnframes())
-        except (OSError, wave.Error):
-            return None
-        aligned = len(raw) - (len(raw) % (PLAYBACK_CHANNELS * PLAYBACK_SAMPWIDTH))
-        raw = raw[:aligned]
-        if volume != 1.0 and raw:
-            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) * float(volume)
-            raw = np.clip(np.rint(arr), -32768.0, 32767.0).astype(np.int16).tobytes()
-        return raw
+    """Decode `path` to 48 kHz stereo s16le PCM, handling 16-bit WAVs in memory."""
+    in_mem = _decode_pcm_wav_in_memory(path, volume)
+    if in_mem is not None:
+        return in_mem
     try:
         res = subprocess.run(
             [

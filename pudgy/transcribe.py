@@ -79,5 +79,10 @@ class WhisperTranscriber:
             segs, _ = model.transcribe(audio, language="en", beam_size=1, vad_filter=False)
         else:
             model = self._get_model(self._settings.cmd_model_name)
-            segs, _ = model.transcribe(audio, language="en", beam_size=5, vad_filter=True)
+            segs, _ = model.transcribe(
+                audio,
+                language="en",
+                beam_size=self._settings.cmd_beam_size,
+                vad_filter=self._settings.cmd_vad_filter,
+            )
         return " ".join(s.text for s in segs).strip()

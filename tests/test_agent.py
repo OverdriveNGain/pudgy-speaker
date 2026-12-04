@@ -246,3 +246,26 @@ class TestAskWithAck:
         assert client.ask_with_ack("hello", timing) == "still works"
         assert finished
         assert any("ack chime failed" in m for _, m in logger.recent_entries())
+
+    def test_skips_duplicate_ack_when_stt_already_played_it(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        def ok_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                '{"result": {"meta": {"finalAssistantVisibleText": "already acked"}}}',
+                "",
+            )
+
+        chime = FakeChimePlayer()
+        client = AgentClient(tmp_settings, chime, state, logger, runner=ok_run)
+        timing: dict[str, float] = {"ack": 0.32, "overlap": 0.29}
+        assert client.ask_with_ack("hello", timing) == "already acked"
+        assert chime.played == []
+        assert timing["ack"] == 0.32
+        assert timing["overlap"] == 0.29
+        assert "agent" in timing and timing["agent"] >= 0.0
