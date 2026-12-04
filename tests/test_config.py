@@ -74,14 +74,21 @@ class TestSettingsOverrides:
         assert defaults.wake_active is None
         assert defaults.audio_keepalive is True
         assert defaults.keepalive_dither == 1
+        assert defaults.turn_enabled is True
+        assert defaults.turn_threshold == 0.5
+        assert defaults.turn_pause_check == 0.55
+        assert defaults.turn_model_path is None
         assert defaults.wake_dir == tmp_path / "state" / "voice" / "wake"
         assert defaults.models_wake_dir == tmp_path / "models" / "wake"
         assert defaults.wake_features_dir == tmp_path / "models" / "wake" / "features"
+        assert defaults.turn_dir == tmp_path / "state" / "voice" / "turn"
+        assert defaults.models_turn_dir == tmp_path / "models" / "turn"
 
         (tmp_path / "pudgy.toml").write_text(
             "vad_enabled = false\nvad_threshold = 0.65\nwake_threshold = 0.72\n"
             'wake_active = "pudgy_hey_okay.onnx"\n'
-            "audio_keepalive = false\nkeepalive_dither = 999\n",
+            "audio_keepalive = false\nkeepalive_dither = 999\n"
+            "turn_enabled = false\nturn_threshold = 0.62\nturn_pause_check = 0.45\n",
             encoding="utf-8",
         )
         from_toml = Settings.from_env(tmp_path)
@@ -91,6 +98,9 @@ class TestSettingsOverrides:
         assert from_toml.wake_active == "pudgy_hey_okay.onnx"
         assert from_toml.audio_keepalive is False
         assert from_toml.keepalive_dither == 64
+        assert from_toml.turn_enabled is False
+        assert from_toml.turn_threshold == 0.62
+        assert from_toml.turn_pause_check == 0.45
 
         monkeypatch.setenv("PUDGY_VAD_ENABLED", "true")
         monkeypatch.setenv("PUDGY_VAD_THRESHOLD", "0.4")
@@ -98,6 +108,10 @@ class TestSettingsOverrides:
         monkeypatch.setenv("PUDGY_WAKE_ACTIVE", "pudgy_hey_okay_hello")
         monkeypatch.setenv("PUDGY_AUDIO_KEEPALIVE", "true")
         monkeypatch.setenv("PUDGY_KEEPALIVE_DITHER", "0")
+        monkeypatch.setenv("PUDGY_TURN_ENABLED", "true")
+        monkeypatch.setenv("PUDGY_TURN_THRESHOLD", "0.75")
+        monkeypatch.setenv("PUDGY_TURN_PAUSE_CHECK", "0.60")
+        monkeypatch.setenv("PUDGY_TURN_MODEL", str(tmp_path / "custom-turn.onnx"))
         from_env = Settings.from_env(tmp_path)
         assert from_env.vad_enabled is True
         assert from_env.vad_threshold == 0.4
@@ -105,6 +119,10 @@ class TestSettingsOverrides:
         assert from_env.wake_active == "pudgy_hey_okay_hello"
         assert from_env.audio_keepalive is True
         assert from_env.keepalive_dither == 0
+        assert from_env.turn_enabled is True
+        assert from_env.turn_threshold == 0.75
+        assert from_env.turn_pause_check == 0.60
+        assert from_env.turn_model_path == (tmp_path / "custom-turn.onnx").resolve()
 
         from_cli = Settings.from_env(tmp_path, wake_active="all")
         assert from_cli.wake_active == "all"

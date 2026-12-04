@@ -5,6 +5,7 @@ import pytest
 
 from pudgy.text import (
     fmt_timing,
+    is_filler_only,
     needs_followup,
     needs_more_speech,
     speakable,
@@ -27,6 +28,14 @@ class TestNeedsMoreSpeech:
             "what about the lights and!",
             "so I was thinking,",
             "call him at the-",
+            "um",
+            "uh",
+            "hmm",
+            "set a timer for um",
+            "hold on",
+            "let's see",
+            "set a timer, you know",
+            "set a timer...",
         ],
     )
     def test_incomplete_or_dangling(self, text: str) -> None:
@@ -50,6 +59,28 @@ class TestNeedsMoreSpeech:
     )
     def test_complete_or_empty(self, text: str | None) -> None:
         assert not needs_more_speech(text)
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Um.", True),
+            ("uh, umm...", True),
+            ("Hmm.", True),
+            ("hold on", True),
+            ("wait a sec.", True),
+            ("let's see", True),
+            ("Okay.", False),
+            ("ok", False),
+            ("yes", False),
+            ("no", False),
+            ("what's the weather like", False),
+            ("...", False),
+            ("", False),
+            (None, False),
+        ],
+    )
+    def test_is_filler_only(self, text: str | None, expected: bool) -> None:
+        assert is_filler_only(text) is expected
 
 
 class TestNeedsFollowup:

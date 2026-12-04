@@ -508,3 +508,148 @@ class TestFollowupCueOrdering:
         )
         assert cap.text == ""
         assert chime.played == []
+
+
+class TestTurnAndMultiPauseCapture:
+    def test_multi_pause_resets_extension_budget_and_filler_cancels(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        tone = tone_bytes(4000 / (16000 * 2), 440)[:4000]
+        silence = b"\x00" * 4000
+        # 1) speech (0.5s) + pause (0.75s) -> Whisper decodes "um..." -> extends
+        # 2) user resumes (0.375s) + pause (0.75s) -> resets budget -> "set a timer for" -> extends
+        # 3) user resumes (0.375s) + pause (0.75s+) -> "set a timer for 5 minutes" -> done
+        mic = ScriptedMic(
+            [tone] * 4
+            + [silence] * 6
+            + [tone] * 3
+            + [silence] * 6
+            + [tone] * 3
+        )
+        settings = replace(
+            tmp_settings,
+            cmd_min_speech=0.35,
+            cmd_end_silence=0.70,
+            cmd_end_silence_max=1.50,
+            cmd_max=10.0,
+        )
+        tr = FakeTranscriber(["um...", "set a timer for", "set a timer for 5 minutes"])
+        cap = capture_command(mic, 0, settings=settings, transcriber=tr, state=state, logger=logger)
+        assert cap.text == "set a timer for 5 minutes"
+        assert cap.extended is True
+        assert len(tr.calls) == 3
+
+        # Filler-only final command cancels instead of querying the agent; "Okay." passes.
+        short_cfg = replace(
+            tmp_settings,
+            cmd_end_silence=0.1,
+            cmd_end_silence_max=0.25,
+            cmd_max=1.0,
+        )
+        tr_filler = FakeTranscriber(["Um."])
+        cap_filler = capture_command(
+            _speech_mic(),
+            0,
+            settings=short_cfg,
+            transcriber=tr_filler,
+            state=state,
+            logger=logger,
+        )
+        assert cap_filler.text == ""
+        assert any("filler-only" in m for _, m in logger.recent_entries())
+
+        tr_ok = FakeTranscriber(["Okay."])
+        cap_ok = capture_command(
+            _speech_mic(),
+            0,
+            settings=short_cfg,
+            transcriber=tr_ok,
+            state=state,
+            logger=logger,
+        )
+        assert cap_ok.text == "Okay."
+
+    def test_smart_turn_early_close_and_hold_open_and_text_safety_net(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        class _FakeTurn:
+            def __init__(self, probs: list[float]) -> None:
+                self._probs = list(probs)
+                self.calls = 0
+
+            @property
+            def ready(self) -> bool:
+                return True
+
+            def predict_end_of_turn(self, pcm_s16le: bytes) -> float | None:
+                self.calls += 1
+                return self._probs.pop(0) if len(self._probs) > 1 else self._probs[0]
+
+        tone = tone_bytes(4000 / (16000 * 2), 440)[:4000]
+        silence = b"\x00" * 4000
+        base = replace(
+            tmp_settings,
+            cmd_min_speech=0.35,
+            turn_pause_check=0.50,
+            cmd_end_silence=1.20,
+            cmd_end_silence_max=2.00,
+            cmd_max=5.0,
+        )
+
+        # 1) Prosody says done (0.92) at 0.5s pause -> closes immediately without waiting 1.2s.
+        tr1 = FakeTranscriber(["Turn off the fan."])
+        td1 = _FakeTurn([0.92])
+        cap1 = capture_command(
+            ScriptedMic([tone] * 4 + [silence] * 20),
+            0,
+            settings=base,
+            transcriber=tr1,
+            state=state,
+            logger=logger,
+            turn_detector=td1,
+        )
+        assert cap1.text == "Turn off the fan."
+        assert cap1.turn_prob == 0.92
+        assert cap1.extended is False
+        assert td1.calls == 1
+        assert len(tr1.calls) == 1
+
+        # 2) Prosody says mid-thought (0.12) at 0.5s pause -> holds open WITHOUT early Whisper,
+        # then user finishes speaking and second Smart Turn check closes cleanly!
+        tr2 = FakeTranscriber(["Turn off the living room lamp."])
+        td2 = _FakeTurn([0.12, 0.88])
+        cap2 = capture_command(
+            ScriptedMic([tone] * 4 + [silence] * 6 + [tone] * 3),
+            0,
+            settings=base,
+            transcriber=tr2,
+            state=state,
+            logger=logger,
+            turn_detector=td2,
+        )
+        assert cap2.text == "Turn off the living room lamp."
+        assert cap2.extended is True
+        assert td2.calls == 2
+        assert len(tr2.calls) == 1  # mid-thought pause skipped early Whisper!
+
+        # 3) Prosody says done (0.85), but Level 1 text guard catches dangling "for" -> extends!
+        tr3 = FakeTranscriber(["set a timer for", "set a timer for noon"])
+        td3 = _FakeTurn([0.85])
+        cap3 = capture_command(
+            _speech_mic(chunks=4),
+            0,
+            settings=base,
+            transcriber=tr3,
+            state=state,
+            logger=logger,
+            turn_detector=td3,
+        )
+        assert cap3.text == "set a timer for noon"
+        assert cap3.extended is True
+        assert len(tr3.calls) == 2

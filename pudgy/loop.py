@@ -31,6 +31,7 @@ from pudgy.safety import is_affirmative, is_barge_in_stop, is_destructive_comman
 from pudgy.state import LoopState
 from pudgy.text import fmt_timing, needs_followup, speakable
 from pudgy.transcribe import Transcriber
+from pudgy.turn import SmartTurnDetector, TurnDetectorProto, resolve_turn_model
 from pudgy.wake import (
     OnnxWakeSpotter,
     WakeSpotterProto,
@@ -150,6 +151,7 @@ class VoiceLoop:
         notifier: NotifierProto,
         speech_detector: SpeechDetectorProto | None = None,
         wake_spotter: WakeSpotterProto | None = None,
+        turn_detector: TurnDetectorProto | None = None,
         clock: Callable[[], float] = time.time,
         perf_clock: Callable[[], float] = time.perf_counter,
     ) -> None:
@@ -164,6 +166,7 @@ class VoiceLoop:
         self.notifier = notifier
         self._speech_detector = speech_detector
         self._wake_spotter = wake_spotter
+        self._turn_detector = turn_detector
         self._clock = clock
         self._perf_clock = perf_clock
         self._mic_lock = threading.Lock()
@@ -207,6 +210,7 @@ class VoiceLoop:
         stop_event: threading.Event | None,
         *,
         speech_detector: SpeechDetectorProto | None = None,
+        turn_detector: TurnDetectorProto | None = None,
     ) -> bool:
         """Require explicit spoken confirmation before sending destructive commands."""
         if not self.settings.confirm_destructive or not is_destructive_command(turn):
@@ -232,6 +236,7 @@ class VoiceLoop:
             state=self.state,
             logger=self.logger,
             speech_detector=speech_detector,
+            turn_detector=turn_detector,
             stop_event=stop_event,
             clock=self._clock,
             perf_clock=self._perf_clock,
@@ -253,6 +258,7 @@ class VoiceLoop:
         initial_command: str,
         initial_timing: dict[str, float],
         speech_detector: SpeechDetectorProto | None = None,
+        turn_detector: TurnDetectorProto | None = None,
         stop_event: threading.Event | None = None,
     ) -> None:
         """Run the initial agent/TTS turn plus any chained follow-up rounds."""
@@ -267,6 +273,7 @@ class VoiceLoop:
                 turn,
                 stop_event,
                 speech_detector=speech_detector,
+                turn_detector=turn_detector,
             ):
                 break
             round_no += 1
@@ -313,6 +320,7 @@ class VoiceLoop:
                 logger=self.logger,
                 timing=timing,
                 speech_detector=speech_detector,
+                turn_detector=turn_detector,
                 stop_event=stop_event,
                 clock=self._clock,
                 perf_clock=self._perf_clock,
@@ -343,6 +351,7 @@ class VoiceLoop:
         close_s: float,
         wake_dec: float,
         speech_detector: SpeechDetectorProto | None = None,
+        turn_detector: TurnDetectorProto | None = None,
         stop_event: threading.Event | None = None,
     ) -> None:
         """Handle one confirmed wake turn and delegate follow-ups to `_run_conversation`."""
@@ -392,6 +401,7 @@ class VoiceLoop:
                 logger=self.logger,
                 preseed=pre,
                 speech_detector=speech_detector,
+                turn_detector=turn_detector,
                 stop_event=stop_event,
                 clock=self._clock,
                 perf_clock=self._perf_clock,
@@ -420,6 +430,7 @@ class VoiceLoop:
             initial_command=command,
             initial_timing=base_timing,
             speech_detector=speech_detector,
+            turn_detector=turn_detector,
             stop_event=stop_event,
         )
         self.state.set_phase(Phase.IDLE)
@@ -432,6 +443,7 @@ class VoiceLoop:
         score: float,
         segment: bytes,
         speech_detector: SpeechDetectorProto | None = None,
+        turn_detector: TurnDetectorProto | None = None,
         stop_event: threading.Event | None = None,
     ) -> None:
         """Handle an instant ONNX wake hit: chime immediately and capture the command."""
@@ -462,6 +474,7 @@ class VoiceLoop:
             state=self.state,
             logger=self.logger,
             speech_detector=speech_detector,
+            turn_detector=turn_detector,
             stop_event=stop_event,
             clock=self._clock,
             perf_clock=self._perf_clock,
@@ -487,9 +500,29 @@ class VoiceLoop:
             initial_command=cap.text,
             initial_timing=base_timing,
             speech_detector=speech_detector,
+            turn_detector=turn_detector,
             stop_event=stop_event,
         )
         self.state.set_phase(Phase.IDLE)
+
+    def _build_turn_detector(self) -> TurnDetectorProto | None:
+        if self._turn_detector is not None:
+            return self._turn_detector if self._turn_detector.ready else None
+        if not self.settings.turn_enabled:
+            return None
+        model_path = resolve_turn_model(
+            self.settings.turn_model_path,
+            self.settings.turn_dir,
+            self.settings.models_turn_dir,
+        )
+        if model_path is None:
+            return None
+        detector = SmartTurnDetector(
+            model_path,
+            rate=self.settings.rate,
+            logger=self.logger,
+        )
+        return detector if detector.ready else None
 
     def _build_speech_detector(self) -> SpeechDetectorProto:
         if self._speech_detector is not None:
@@ -565,6 +598,7 @@ class VoiceLoop:
 
         speech_detector = self._build_speech_detector()
         wake_spotter = self._build_wake_spotter()
+        turn_detector = self._build_turn_detector()
         reg_dirs = [self.settings.wake_dir, self.settings.models_wake_dir]
         if self.settings.wake_onnx_path is not None:
             extra_dir = (
@@ -605,6 +639,11 @@ class VoiceLoop:
             self.logger.log(
                 f"vad: Silero VAD enabled (threshold={self.settings.vad_threshold:.2f}, "
                 f"silence_rms={self.settings.silence_rms})"
+            )
+        if isinstance(turn_detector, SmartTurnDetector):
+            self.logger.log(
+                f"turn: Smart Turn v3 enabled ({turn_detector.model_path.name}, "
+                f"threshold={self.settings.turn_threshold:.2f})"
             )
 
         proc = self.open_mic()
@@ -677,6 +716,7 @@ class VoiceLoop:
                                 score=score,
                                 segment=segment,
                                 speech_detector=speech_detector,
+                                turn_detector=turn_detector,
                                 stop_event=stop_event,
                             )
                         except Exception:  # fault isolation: one bad turn never kills the loop
@@ -729,6 +769,7 @@ class VoiceLoop:
                             close_s=seg.close_seconds,
                             wake_dec=wake_dec,
                             speech_detector=speech_detector,
+                            turn_detector=turn_detector,
                             stop_event=stop_event,
                         )
                     except Exception:  # fault isolation: one bad turn never kills the loop

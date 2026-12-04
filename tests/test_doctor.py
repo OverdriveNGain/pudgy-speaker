@@ -199,3 +199,48 @@ class TestDoctor:
         )
         assert rc_fail == 1
         assert "active model not found: nonexistent" in rep_fail
+
+    def test_doctor_checks_smart_turn_model_status(self, tmp_settings: Settings) -> None:
+        s_off = replace(tmp_settings, mock_agent=True, turn_enabled=False)
+        rep_off, _ = format_doctor_report(
+            run_doctor(
+                s_off,
+                DarwinBackend(),
+                which=lambda name: f"/usr/bin/{name}",
+                module_exists=lambda _: True,
+            )
+        )
+        assert "[OK]   turn:smart-turn" in rep_off
+        assert "disabled" in rep_off
+
+        turn_file = tmp_settings.models_turn_dir / "smart-turn.onnx"
+        turn_file.parent.mkdir(parents=True, exist_ok=True)
+        turn_file.write_bytes(b"onnx")
+        s_on = replace(tmp_settings, mock_agent=True, turn_enabled=True)
+        rep_on, _ = format_doctor_report(
+            run_doctor(
+                s_on,
+                DarwinBackend(),
+                which=lambda name: f"/usr/bin/{name}",
+                module_exists=lambda _: True,
+            )
+        )
+        assert "[OK]   turn:smart-turn" in rep_on
+        assert "smart-turn.onnx" in rep_on
+
+        s_bad = replace(
+            tmp_settings,
+            mock_agent=True,
+            turn_enabled=True,
+            turn_model_path=tmp_settings.repo_dir / "missing-turn.onnx",
+        )
+        rep_bad, rc_bad = format_doctor_report(
+            run_doctor(
+                s_bad,
+                DarwinBackend(),
+                which=lambda name: f"/usr/bin/{name}",
+                module_exists=lambda _: True,
+            )
+        )
+        assert rc_bad == 1
+        assert "[FAIL] turn:smart-turn" in rep_bad

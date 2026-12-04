@@ -18,8 +18,9 @@ from pudgy.chime import ChimePlayerProto
 from pudgy.config import Phase, Settings
 from pudgy.logging import VoiceLogger
 from pudgy.state import LoopState
-from pudgy.text import needs_more_speech
+from pudgy.text import is_filler_only, needs_more_speech
 from pudgy.transcribe import Transcriber
+from pudgy.turn import TurnDetectorProto
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ class Capture:
     decode: float  # whisper seconds spent inside this capture
     waited: float  # wall seconds from `start` to giving up
     extended: bool  # the endpoint guard held the gate open for a re-decode
+    turn_prob: float | None = None
 
 
 def followup_cue(
@@ -85,6 +87,7 @@ def capture_command(
     preseed: bytes = b"",
     followup: bool = False,
     speech_detector: SpeechDetectorProto | None = None,
+    turn_detector: TurnDetectorProto | None = None,
     stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.time,
     perf_clock: Callable[[], float] = time.perf_counter,
@@ -109,7 +112,10 @@ def capture_command(
     deadline = started + settings.cmd_max
     gate = settings.cmd_end_silence
     decode_total = 0.0
-    extended = False
+    pause_extended = False
+    ever_extended = False
+    turn_checked = False
+    turn_prob: float | None = None
     decoded = False
     stopped = False
     text = ""
@@ -149,6 +155,9 @@ def capture_command(
             if voiced:
                 speech += step
                 silence = 0.0
+                pause_extended = False
+                turn_checked = False
+                gate = settings.cmd_end_silence
             else:
                 silence += step
 
@@ -164,7 +173,30 @@ def capture_command(
             logger=logger,
         ):
             break
-        if speech < settings.cmd_min_speech or silence < gate:
+        if speech < settings.cmd_min_speech:
+            continue
+
+        if (
+            turn_detector is not None
+            and turn_detector.ready
+            and not turn_checked
+            and not pause_extended
+            and silence >= settings.turn_pause_check
+            and silence < settings.cmd_end_silence_max
+        ):
+            prob = turn_detector.predict_end_of_turn(bytes(audio))
+            turn_checked = True
+            if prob is not None:
+                turn_prob = prob
+                if prob >= settings.turn_threshold:
+                    gate = min(gate, silence)
+                else:
+                    pause_extended = True
+                    ever_extended = True
+                    gate = settings.cmd_end_silence_max
+                    continue
+
+        if silence < gate:
             continue
 
         t_dec = perf_clock()
@@ -172,11 +204,12 @@ def capture_command(
         decode_total += perf_clock() - t_dec
         decoded = True
         if (
-            not extended
+            not pause_extended
             and silence < settings.cmd_end_silence_max
             and needs_more_speech(text)
         ):
-            extended = True
+            pause_extended = True
+            ever_extended = True
             gate = settings.cmd_end_silence_max
             continue
         break
@@ -186,20 +219,25 @@ def capture_command(
         text = transcriber.transcribe(bytes(audio))
         decode_total += perf_clock() - t_dec
 
+    if not followup and text and is_filler_only(text):
+        logger.log(f"command: filler-only ({text!r}), cancelled")
+        text = ""
+
     waited = clock() - started
     state.set_transcript(text)
     db = amplitude_to_dbfs(peak, floor_db=-90.0)
+    turn_note = f" turn={turn_prob:.2f}" if turn_prob is not None else ""
     if followup:
         logger.log(
             f"followup: peak={db:.1f} dBFS speech={speech:.1f}s "
-            f"dec={decode_total:.2f}s ext={int(extended)} text={text!r}"
+            f"dec={decode_total:.2f}s ext={int(ever_extended)}{turn_note} text={text!r}"
         )
     else:
         logger.log(
             f"command: speech={speech:.1f}s peak={db:.1f} dBFS "
-            f"dec={decode_total:.2f}s ext={int(extended)} text={text!r}"
+            f"dec={decode_total:.2f}s ext={int(ever_extended)}{turn_note} text={text!r}"
         )
-    return Capture(text, speech, decode_total, waited, extended)
+    return Capture(text, speech, decode_total, waited, ever_extended, turn_prob=turn_prob)
 
 
 def open_followup_window(
@@ -212,6 +250,7 @@ def open_followup_window(
     logger: VoiceLogger,
     timing: dict[str, float] | None = None,
     speech_detector: SpeechDetectorProto | None = None,
+    turn_detector: TurnDetectorProto | None = None,
     stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.time,
     perf_clock: Callable[[], float] = time.perf_counter,
@@ -236,6 +275,7 @@ def open_followup_window(
         logger=logger,
         followup=True,
         speech_detector=speech_detector,
+        turn_detector=turn_detector,
         stop_event=stop_event,
         clock=clock,
         perf_clock=perf_clock,

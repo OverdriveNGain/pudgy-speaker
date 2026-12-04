@@ -13,6 +13,7 @@ from typing import Literal
 from pudgy.audio import discover_bundled_silero_vad, is_pcm_wav
 from pudgy.backends import AudioBackend, BackendError
 from pudgy.config import Settings
+from pudgy.turn import resolve_turn_model
 from pudgy.wake import (
     load_wake_registry,
     resolve_wake_feature_models,
@@ -209,6 +210,35 @@ def run_doctor(
                     "wake:onnx",
                     "warn",
                     "feature extractors unavailable (using Whisper wake)",
+                )
+            )
+
+    if not settings.turn_enabled:
+        results.append(CheckResult("turn:smart-turn", "ok", "disabled (text heuristics)"))
+    else:
+        turn_model = resolve_turn_model(
+            settings.turn_model_path,
+            settings.turn_dir,
+            settings.models_turn_dir,
+        )
+        if turn_model is not None and ort_ok_wake:
+            results.append(CheckResult("turn:smart-turn", "ok", str(turn_model)))
+        elif settings.turn_model_path is not None:
+            gaps = [
+                label
+                for label, ok in (
+                    ("model missing", turn_model is not None),
+                    ("onnxruntime missing", ort_ok_wake),
+                )
+                if not ok
+            ]
+            results.append(CheckResult("turn:smart-turn", "fail", ", ".join(gaps)))
+        else:
+            results.append(
+                CheckResult(
+                    "turn:smart-turn",
+                    "warn",
+                    "model unavailable (using text heuristics)",
                 )
             )
 

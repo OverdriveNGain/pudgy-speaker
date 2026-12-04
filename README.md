@@ -156,11 +156,20 @@ MacBook setup and laptop workflow: **[docs/DEV.md](docs/DEV.md)**.
   noise (`~ −90 dBFS`) and splices chimes/TTS directly into it; on macOS it keeps
   a lightweight `afplay` keepalive stream active in the background.
 
-- **Command Capture & Follow-Up Chain ([pudgy/capture.py](pudgy/capture.py), [pudgy/text.py](pudgy/text.py)).**
-  Commands stop on `cmd_end_silence` (1.2 s) unless `needs_more_speech()` detects
-  a dangling phrase (extends once up to `cmd_end_silence_max` = 2.8 s); empty
-  wake commands give up at `cmd_empty_max` = 2.0 s. Replies ending with `?` (or
-  matching `FOLLOWUP_PHRASES`) chime `up` and open a 4 s follow-up window.
+- **Command Capture, Smart Turn v3 Prosody & Follow-Up Chain ([pudgy/capture.py](pudgy/capture.py), [pudgy/turn.py](pudgy/turn.py), [pudgy/text.py](pudgy/text.py)).**
+  Uses two layers to tell a thinking pause from the end of your question:
+  1. **Audio intonation (Smart Turn v3.2):** after `turn_pause_check` (`0.55 s`)
+     of pause, [models/turn/smart-turn-v3.2-cpu.onnx](models/turn/smart-turn-v3.2-cpu.onnx)
+     evaluates your last 8 s of audio (`0..1` turn-complete score); mid-thought
+     intonation holds the mic open up to `cmd_end_silence_max` (`2.8 s`) without
+     an early Whisper pass, while completed turns close faster.
+  2. **Filler & multi-pause text guard:** `needs_more_speech()` catches dangling
+     clauses, trailing `...`, filler words (*"um"*, *"uh"*, *"hmm"*), and
+     hesitation phrases (*"hold on"*, *"let's see"*, *"you know"*), resets the
+     extension budget whenever you resume speaking, and cancels filler-only noise
+     (`is_filler_only()`). Empty wake captures give up at `cmd_empty_max` = 2.0 s.
+  Replies ending with `?` (or matching `FOLLOWUP_PHRASES`) chime `up` and open a
+  4 s follow-up window.
 - **Pipelined TTS, Safety, & Barge-In ([pudgy/tts.py](pudgy/tts.py), [pudgy/safety.py](pudgy/safety.py), [pudgy/loop.py](pudgy/loop.py)).**
   - Multi-sentence English replies render sentence `i+1` with Piper concurrently
     while playing sentence `i` cleanly interruptibly. Fallback chain: Piper →
@@ -201,6 +210,10 @@ Precedence: **CLI flags > `PUDGY_*` env vars (non-empty) > optional repo-root `p
 | `wake_model_name` | `PUDGY_WAKE_MODEL` | `"tiny.en"` | Whisper model for fallback wake pass (`fast=True`) |
 | `cmd_model_name` | `PUDGY_CMD_MODEL` | `"base.en"` | Whisper model for command & follow-up transcription |
 | `cmd_end_silence` | `PUDGY_CMD_END_SILENCE` | `1.2` | Trailing silence (s) before command decode |
+| `turn_enabled` | `PUDGY_TURN_ENABLED` | `true` | Enable Smart Turn v3.2 audio prosody/intonation endpointing |
+| `turn_threshold` | `PUDGY_TURN_THRESHOLD` | `0.5` | Smart Turn turn-complete cutoff (`0..1`) |
+| `turn_pause_check` | `PUDGY_TURN_PAUSE_CHECK` | `0.55` | Pause duration (s) before running Smart Turn check |
+| `turn_model_path` | `PUDGY_TURN_MODEL` | unset | Custom Smart Turn `.onnx` path (auto-loads `state/voice/turn/` & `models/turn/`) |
 | `followup_window` | `PUDGY_FOLLOWUP_WINDOW` | `4.0` | Seconds to begin speaking in a follow-up window |
 | `barge_in` | `PUDGY_BARGE_IN` | `false` | Allow interrupting TTS playback with voice stop/wake |
 | `confirm_destructive` | `PUDGY_CONFIRM_DESTRUCTIVE` | `true` | Require spoken confirmation before destructive commands |
@@ -219,6 +232,7 @@ For coding agents, OpenClaw skills, or automated diagnostics working with this r
 - [pudgy_voice.py](pudgy_voice.py) — thin root entrypoint kept stable for `deploy/pudgy-voice.service`.
 - [pudgy/](pudgy) — typed Python 3.10+ package (`config`, `logging`, `state`, `backends`, `audio`, `wake`, `text`, `chime`, `transcribe`, `tts`, `agent`, `capture`, `notify`, `loop`, `ui`, `cli`, `doctor`, `stats`).
 - [models/wake/](models/wake) — tracked `openWakeWord` `.onnx` wake classifiers, `models.json` registry (model -> wake words + active selector), and shared `features/` extractors.
+- [models/turn/](models/turn) — tracked Pipecat `smart-turn-v3.2-cpu.onnx` end-of-turn prosody classifier (BSD-2-Clause).
 - [tests/](tests) — 251 hermetic unit tests (zero mic/audio/network hardware required).
 - `state/voice/` (gitignored) — runtime `listen.log` (rotates at 5 MB to `listen.log.1`), cached chimes, Piper ONNX voice, `accepts/` (last 20 wake clips), `cmd.wav`.
 

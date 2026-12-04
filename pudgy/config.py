@@ -182,7 +182,11 @@ class Settings:
     wake_model_name: str = "tiny.en"  # wake check (fast)
     cmd_model_name: str = "base.en"  # command transcription (accurate)
 
-    # Capture & follow-up endpointing
+    # Capture & follow-up endpointing (+ Smart Turn v3 prosody detector)
+    turn_enabled: bool = True
+    turn_threshold: float = 0.5
+    turn_pause_check: float = 0.55  # pause before Smart Turn prosody check
+    turn_model_path: Path | None = None
     cmd_min_speech: float = 0.35  # seconds of speech before a command counts
     cmd_max: float = 12.0
     # 2.0s was very conservative (Alexa-class endpointing is ~0.6-1.0s). The gate
@@ -260,6 +264,14 @@ class Settings:
     def wake_features_dir(self) -> Path:
         return self.models_wake_dir / "features"
 
+    @property
+    def turn_dir(self) -> Path:
+        return self.state_dir / "turn"
+
+    @property
+    def models_turn_dir(self) -> Path:
+        return self.repo_dir / "models" / "turn"
+
     @classmethod
     def from_env(
         cls,
@@ -294,6 +306,9 @@ class Settings:
 
         raw_wake_onnx = pick("wake_onnx_path", "PUDGY_WAKE_ONNX", None)
         wake_onnx = Path(str(raw_wake_onnx)).expanduser() if raw_wake_onnx else None
+
+        raw_turn_model = pick("turn_model_path", "PUDGY_TURN_MODEL", None)
+        turn_model = Path(str(raw_turn_model)).expanduser() if raw_turn_model else None
 
         raw_wake_active = (
             wake_active
@@ -350,6 +365,13 @@ class Settings:
             ),
             wake_model_name=str(pick("wake_model_name", "PUDGY_WAKE_MODEL", "tiny.en")),
             cmd_model_name=str(pick("cmd_model_name", "PUDGY_CMD_MODEL", "base.en")),
+            turn_enabled=_as_bool(pick("turn_enabled", "PUDGY_TURN_ENABLED", True), True),
+            turn_threshold=_as_float(pick("turn_threshold", "PUDGY_TURN_THRESHOLD", 0.5), 0.5),
+            turn_pause_check=_as_float(
+                pick("turn_pause_check", "PUDGY_TURN_PAUSE_CHECK", 0.55),
+                0.55,
+            ),
+            turn_model_path=turn_model,
             cmd_end_silence=_as_float(
                 pick("cmd_end_silence", "PUDGY_CMD_END_SILENCE", 1.2),
                 1.2,

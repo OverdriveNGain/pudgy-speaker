@@ -51,6 +51,65 @@ INCOMPLETE_TAIL: frozenset[str] = frozenset(
     )
 )
 
+# Spoken hesitation/filler tokens: hearing one at the end of a partial capture
+# (or alone) signals the speaker is thinking and has not finished their command.
+FILLER_WORDS: frozenset[str] = frozenset(
+    (
+        "um",
+        "uh",
+        "uhm",
+        "umm",
+        "ummm",
+        "uhh",
+        "uhhh",
+        "er",
+        "erm",
+        "hmm",
+        "hm",
+        "hmmm",
+        "ah",
+        "ahh",
+        "eh",
+    )
+)
+
+HESITATION_PHRASES: tuple[str, ...] = (
+    "let's see",
+    "lets see",
+    "let me think",
+    "let me see",
+    "hold on",
+    "one second",
+    "one sec",
+    "give me a second",
+    "give me a sec",
+    "you know",
+    "i mean",
+    "kind of",
+    "sort of",
+    "wait a second",
+    "wait a sec",
+    "hang on",
+)
+
+STANDALONE_HESITATIONS: frozenset[str] = frozenset(
+    (
+        "wait",
+        "let's see",
+        "lets see",
+        "let me think",
+        "let me see",
+        "hold on",
+        "one second",
+        "one sec",
+        "give me a second",
+        "give me a sec",
+        "wait a second",
+        "wait a sec",
+        "hang on",
+    )
+)
+
 # Reply-text heuristic (Jeremy 2026-12-02, option 5a) deciding whether Pudgy's
 # answer invites another spoken turn without the wake word.
 FOLLOWUP_PHRASES: tuple[str, ...] = (
@@ -75,6 +134,20 @@ FOLLOWUP_PHRASES: tuple[str, ...] = (
 )
 
 
+def is_filler_only(text: str | None) -> bool:
+    """True when text consists solely of spoken filler tokens or standalone hesitations."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    words = re.findall(r"[a-z']+", t.lower())
+    if not words:
+        return False
+    if all(w in FILLER_WORDS for w in words):
+        return True
+    normalized = " ".join(words)
+    return normalized in STANDALONE_HESITATIONS
+
+
 def needs_more_speech(text: str | None) -> bool:
     """True when a command transcript looks cut off (Jeremy 2026-12-02).
 
@@ -84,10 +157,20 @@ def needs_more_speech(text: str | None) -> bool:
     t = (text or "").strip()
     if not t:
         return False
-    if t[-1] in ",-":
-        return True
     words = re.findall(r"[a-z']+", t.lower())
-    return bool(words) and words[-1] in INCOMPLETE_TAIL
+    if not words:
+        return False
+    if t.endswith((",", "-", "—", "...", "…")):
+        return True
+    if is_filler_only(t):
+        return True
+    normalized = " ".join(words)
+    if any(
+        normalized == phrase or normalized.endswith(f" {phrase}")
+        for phrase in HESITATION_PHRASES
+    ):
+        return True
+    return words[-1] in INCOMPLETE_TAIL or words[-1] in FILLER_WORDS
 
 
 def needs_followup(text: str | None) -> bool:
