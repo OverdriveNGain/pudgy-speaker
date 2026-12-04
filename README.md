@@ -69,6 +69,7 @@ make run         # stop prior loops/unit and restart the headless systemd unit
 make status      # systemd unit status + live process count
 make stop        # stop the systemd unit and any running pudgy loop process
 make logs        # tail state/voice/listen.log
+make observe     # attach read-only live dashboard to running daemon (great over SSH)
 make dev         # stop prior loops and launch interactive dashboard (ARGS="--barge-in")
 make dev-mock    # stop prior loops and launch offline dashboard (--mock-agent)
 make chime       # delete, re-render, and play all cached chimes (down, up, ack)
@@ -86,6 +87,7 @@ python3 pudgy_voice.py --help                 # full CLI help & examples
 python3 pudgy_voice.py                        # interactive dev dashboard (no curses in `run`/`--headless`)
 python3 pudgy_voice.py --mock-agent           # offline dev dashboard with canned replies
 python3 pudgy_voice.py --headless             # plain stdout/log loop (= `run`)
+python3 pudgy_voice.py observe                # read-only live dashboard attached to running daemon
 python3 pudgy_voice.py run                    # systemd entrypoint (never imports pudgy.ui or curses)
 python3 pudgy_voice.py run --once --seconds 30
 python3 pudgy_voice.py --barge-in run         # allow spoken "stop"/"hey pudgy" to interrupt TTS
@@ -107,6 +109,13 @@ live mic meter vs `silence_rms`, phase timer, last transcript/reply/error,
 turn timing bars, and scrolling log tail. Keys: `q` quit (releases mic cleanly),
 `l` toggle key-events filter, `d` dump state JSON to `listen.log`, `r` reset
 meter peak, `?` help overlay.
+
+To monitor a running headless daemon (`make run` / systemd / started by OpenClaw)
+from an SSH session without touching the mic or stopping the service, run:
+
+```bash
+make observe      # same live dashboard UI, read-only; press `q` to detach
+```
 
 MacBook setup and laptop workflow: **[docs/DEV.md](docs/DEV.md)**.
 

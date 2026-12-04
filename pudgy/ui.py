@@ -11,12 +11,14 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
+from pathlib import Path
 from typing import Protocol
 
 from pudgy.audio import amplitude_to_dbfs
 from pudgy.config import TIMING_ORDER, Phase, Settings
 from pudgy.logging import VoiceLogger
-from pudgy.state import LoopSnapshot, LoopState
+from pudgy.state import LoopSnapshot, LoopState, read_published_state
 
 LEVEL_FLOOR_DB: float = -60.0  # left edge of the meter
 METER_WIDTH: int = 46  # characters of the input bar
@@ -34,6 +36,16 @@ HELP_LINES: tuple[str, ...] = (
     "  --wake-model <name> (pick active ONNX wake model from models.json or 'all')",
     "  --backend linux|darwin, --device :default|list (macOS) / hw:1,0|auto (Linux)",
     "  overrides: CLI flags > PUDGY_* env vars > pudgy.toml > defaults",
+)
+OBSERVE_HELP_LINES: tuple[str, ...] = (
+    "PUDGY OBSERVE (read-only) - keys",
+    "",
+    "  q  detach (leaves the running daemon/service untouched)",
+    "  l  toggle log filter: everything <-> key events only",
+    "  ?  toggle this help",
+    "",
+    "  Reads live telemetry from state/voice/state.json and state/voice/listen.log.",
+    "  Start headless loop via `make run` or `python3 pudgy_voice.py run`.",
 )
 KEY_LOG_PREFIXES: tuple[str, ...] = (
     "WAKE",
@@ -173,6 +185,9 @@ def render(
     wake_threshold: float = 0.8,
     vad_enabled: bool = True,
     vad_threshold: float = 0.5,
+    title: str = "PUDGY DEV",
+    help_lines: Sequence[str] = HELP_LINES,
+    footer_keys: str = "q quit  l log filter  d dump  r reset meter  ? help",
 ) -> list[str]:
     """Pure dashboard layout: N lines, each exactly `width` characters."""
     width = max(40, int(width))
@@ -199,7 +214,7 @@ def render(
             "   (lower=more sensitive)"
         )
 
-    left = f" PUDGY DEV  |  {phase}  ({dwell:.1f}s)"
+    left = f" {title}  |  {phase}  ({dwell:.1f}s)"
     right = f"turns {state.turn}  wakes {state.wakes}  up {uptime} "
     head = _fit(left + " " * max(1, width - len(left) - len(right)) + right, width)
 
@@ -235,12 +250,12 @@ def render(
     footer = _fit(
         f" backend {backend}"
         f"  |  wake {_clip(wake_label, 20)}"
-        "  |  q quit  l log filter  d dump  r reset meter  ? help",
+        f"  |  {footer_keys}",
         width,
     )
 
     if help_on:
-        help_rows = [_fit(" " + ln, width) for ln in HELP_LINES]
+        help_rows = [_fit(" " + ln, width) for ln in help_lines]
         avail = max(0, height - len(body) - 1)
         out = body + help_rows[:avail]
         if len(out) < height - 1:
@@ -321,7 +336,155 @@ class Controller:
         )
 
 
-def _curses_loop(stdscr: _CursesScreen, ctl: Controller) -> int:
+class _UiControllerProto(Protocol):
+    quit: bool
+
+    def handle(self, key: str) -> None: ...
+
+    def frame(self, width: int, height: int) -> list[str]: ...
+
+
+def tail_log_lines(
+    log_path: Path,
+    *,
+    show_all: bool = True,
+    max_bytes: int = 65536,
+    max_lines: int = 200,
+) -> list[str]:
+    """Read and format the tail of `listen.log` for the read-only `observe` view."""
+    if not log_path.is_file():
+        return []
+    try:
+        with log_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    raw_lines = raw.splitlines()
+    if size > max_bytes and raw_lines:
+        raw_lines = raw_lines[1:]
+    out: list[str] = []
+    for line in raw_lines[-max_lines:]:
+        parts = line.split(" ", 2)
+        if len(parts) == 3 and len(parts[0]) == 10 and len(parts[1]) == 8:
+            ts_hms, msg = parts[1], parts[2]
+        else:
+            ts_hms, msg = "", line
+        if not show_all and not msg.startswith(KEY_LOG_PREFIXES):
+            continue
+        out.append(f"{ts_hms} {msg}" if ts_hms else msg)
+    return out
+
+
+class ObserveController:
+    """Read-only dashboard controller tailing `state.json` and `listen.log`."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        stale_seconds: float = 3.0,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._settings = settings
+        self._stale_seconds = max(0.5, float(stale_seconds))
+        self._clock = clock
+        self.show_all: bool = True
+        self.help_on: bool = False
+        self.quit: bool = False
+
+    def handle(self, key: str) -> None:
+        if key == "q":
+            self.quit = True
+        elif key == "l":
+            self.show_all = not self.show_all
+        elif key == "?":
+            self.help_on = not self.help_on
+
+    def frame(self, width: int, height: int) -> list[str]:
+        now = self._clock()
+        published = read_published_state(self._settings.state_json_path)
+        lines = tail_log_lines(self._settings.log_path, show_all=self.show_all)
+
+        live = (
+            published is not None
+            and not published.snapshot.stopping
+            and (now - published.updated_at) <= self._stale_seconds
+        )
+        if published is not None and live:
+            snap = replace(published.snapshot, now=now)
+            title = f"PUDGY OBSERVE (pid {published.pid})" if published.pid else "PUDGY OBSERVE"
+            silence_rms = published.silence_rms
+            wake_model_name = published.wake_model_name
+            wake_threshold = published.wake_threshold
+            vad_enabled = published.vad_enabled
+            vad_threshold = published.vad_threshold
+        else:
+            msg = "daemon offline - waiting for state/voice/state.json (start via make run)"
+            if published is not None:
+                base = published.snapshot
+                snap = replace(
+                    base,
+                    phase=Phase.STOPPING,
+                    phase_at=published.updated_at or base.phase_at,
+                    level=0.0,
+                    peak=0.0,
+                    stopping=True,
+                    last_error=base.last_error or msg,
+                    now=now,
+                )
+                silence_rms = published.silence_rms
+                wake_model_name = published.wake_model_name
+                wake_threshold = published.wake_threshold
+                vad_enabled = published.vad_enabled
+                vad_threshold = published.vad_threshold
+            else:
+                snap = LoopSnapshot(
+                    started=now,
+                    phase=Phase.STOPPING,
+                    phase_at=now,
+                    level=0.0,
+                    peak=0.0,
+                    transcript="",
+                    reply="",
+                    timings={},
+                    turn=0,
+                    wakes=0,
+                    stopping=True,
+                    backend="offline",
+                    device="",
+                    agent=self._settings.agent_key,
+                    last_error=msg,
+                    now=now,
+                )
+                silence_rms = self._settings.silence_rms
+                wake_model_name = self._settings.wake_model_name
+                wake_threshold = self._settings.wake_threshold
+                vad_enabled = self._settings.vad_enabled
+                vad_threshold = self._settings.vad_threshold
+            title = "PUDGY OBSERVE (offline)"
+
+        return render(
+            snap,
+            lines,
+            width,
+            height,
+            show_all=self.show_all,
+            help_on=self.help_on,
+            silence_rms=silence_rms,
+            wake_model_name=wake_model_name,
+            wake_threshold=wake_threshold,
+            vad_enabled=vad_enabled,
+            vad_threshold=vad_threshold,
+            title=title,
+            help_lines=OBSERVE_HELP_LINES,
+            footer_keys="q detach  l log filter  ? help",
+        )
+
+
+def _curses_loop(stdscr: _CursesScreen, ctl: _UiControllerProto) -> int:
     import curses
 
     curses.curs_set(0)
@@ -383,7 +546,7 @@ def _cbreak_stdin() -> Iterator[None]:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
 
 
-def _ansi_loop(ctl: Controller) -> int:
+def _ansi_loop(ctl: _UiControllerProto) -> int:
     out = sys.stdout
     out.write("\x1b[?1049h\x1b[?25l")
     out.flush()
@@ -405,7 +568,7 @@ def _ansi_loop(ctl: Controller) -> int:
     return 0
 
 
-def _ui_loop(ctl: Controller, logger: VoiceLogger) -> int:
+def _ui_loop(ctl: _UiControllerProto, logger: VoiceLogger | None = None) -> int:
     """Curses when the terminal supports it, else the ANSI repaint loop."""
     term = os.environ.get("TERM", "")
     try:
@@ -414,8 +577,19 @@ def _ui_loop(ctl: Controller, logger: VoiceLogger) -> int:
 
             return curses.wrapper(lambda stdscr: _curses_loop(stdscr, ctl))
     except Exception as exc:
-        logger.log(f"dev ui: curses unavailable ({exc}), ANSI fallback")
+        if logger is not None:
+            logger.log(f"dev ui: curses unavailable ({exc}), ANSI fallback")
     return _ansi_loop(ctl)
+
+
+def main_observe(
+    settings: Settings,
+    *,
+    ui_runner: Callable[[_UiControllerProto, VoiceLogger | None], int] | None = None,
+) -> int:
+    """Attach the read-only dashboard to a running headless daemon via state.json + log."""
+    ctl = ObserveController(settings)
+    return (ui_runner or _ui_loop)(ctl, None)
 
 
 @contextlib.contextmanager

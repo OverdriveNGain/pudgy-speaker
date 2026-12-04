@@ -124,15 +124,16 @@ _CLI_EPILOG: str = """\
 modes & assets:
   bare invocation    interactive dev dashboard (keys: q quit, l filter, d dump, r reset, ? help)
   run / --headless   plain stdout/log loop for systemd (never imports curses)
+  observe            read-only live dashboard attached to a running headless daemon
   flags              common flags work either before or after a subcommand
   config precedence  CLI flags > PUDGY_* env vars > pudgy.toml > defaults
-  bundled/tracked    Silero VAD auto-loads from faster-whisper; custom ONNX wake models
-                     live in models/wake/ (registered with wake words in models.json,
-                     active selected via --wake-model / PUDGY_WAKE_ACTIVE / models.json)
+  bundled/tracked    Silero VAD auto-loads from faster-whisper; Smart Turn v3.2 prosody from
+                     models/turn/; custom ONNX wake models from models/wake/ (models.json)
 
 examples:
   pudgy_voice.py --mock-agent                offline dev UI with canned agent replies
   pudgy_voice.py --barge-in run --once       single headless turn with voice barge-in
+  pudgy_voice.py observe                     attach read-only dashboard to running service (SSH)
   pudgy_voice.py doctor                      preflight check of audio, VAD, wake, and TTS
   pudgy_voice.py stats --days 7              wake hit rate and latency summary
 """
@@ -208,6 +209,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_stats.add_argument("--days", type=int, default=None, help="limit summary to the last N days")
+    sub.add_parser(
+        "observe",
+        parents=[sub_common],
+        help="attach read-only live dashboard to a running headless daemon",
+        description="Display the live meter, wake info, timings, and logs from a running daemon.",
+    )
     return ap
 
 
@@ -244,12 +251,20 @@ def _run_dev_ui(loop: CliLoopProto) -> int:
     return main_ui(loop)
 
 
+def _run_observe_ui(settings: Settings) -> int:
+    """Import `pudgy.ui` lazily so `--headless`/`run` never load curses."""
+    from pudgy.ui import main_observe
+
+    return main_observe(settings)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     backend_factory: Callable[[str | None, str | None], AudioBackend] | None = None,
     loop_factory: Callable[[Settings, AudioBackend], CliLoopProto] | None = None,
     ui_entrypoint: Callable[[CliLoopProto], int] | None = None,
+    observe_entrypoint: Callable[[Settings], int] | None = None,
 ) -> int:
     """Parse CLI args, validate backend, and dispatch to the requested command."""
     ap = build_parser()
@@ -275,6 +290,9 @@ def main(
         )
         print(format_stats(stats))
         return 0
+
+    if cmd == "observe":
+        return (observe_entrypoint or _run_observe_ui)(settings)
 
     make_backend = backend_factory or (
         lambda name, dev: get_backend(

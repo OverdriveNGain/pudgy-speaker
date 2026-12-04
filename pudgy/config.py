@@ -272,6 +272,10 @@ class Settings:
     def models_turn_dir(self) -> Path:
         return self.repo_dir / "models" / "turn"
 
+    @property
+    def state_json_path(self) -> Path:
+        return self.state_dir / "state.json"
+
     @classmethod
     def from_env(
         cls,

@@ -2,9 +2,9 @@ REPO := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 PY   := /usr/bin/python3
 DEV_PY := $(if $(wildcard $(REPO)/.venv/bin/python),$(REPO)/.venv/bin/python,$(PY))
 UNIT := pudgy-voice.service
-LOOP_PID_CMD := ps -eo pid=,args= 2>/dev/null | awk '/[Pp]ython[^ ]* .*[p]udgy_voice\.py/ && !/(doctor|stats|help)( |$$)/ {print $$1}'
+LOOP_PID_CMD := ps -eo pid=,args= 2>/dev/null | awk '/[Pp]ython[^ ]* .*[p]udgy_voice\.py/ && !/(doctor|stats|help|observe)( |$$)/ {print $$1}'
 
-.PHONY: help run restart status logs chime stop test lint typecheck check doctor stats dev dev-mock install
+.PHONY: help run restart status logs observe chime stop test lint typecheck check doctor stats dev dev-mock install
 
 help:           ## list Make targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -18,10 +18,13 @@ restart: run    ## alias for run
 status:         ## unit state + live loop processes
 	@if command -v systemctl >/dev/null 2>&1; then systemctl --user --no-pager status $(UNIT) || true; fi
 	@echo "--- loop processes ---"
-	@ps -eo pid=,args= 2>/dev/null | awk '/[Pp]ython[^ ]* .*[p]udgy_voice\.py/ && !/(doctor|stats|help)( |$$)/' || true
+	@ps -eo pid=,args= 2>/dev/null | awk '/[Pp]ython[^ ]* .*[p]udgy_voice\.py/ && !/(doctor|stats|help|observe)( |$$)/' || true
 
 logs:           ## follow the loop log
 	tail -f $(REPO)/state/voice/listen.log
+
+observe:        ## attach read-only live dashboard to a running headless service (SSH)
+	cd $(REPO) && $(DEV_PY) pudgy_voice.py observe
 
 dev: stop       ## stop prior runs and launch interactive dev dashboard (ARGS="--barge-in")
 	cd $(REPO) && $(DEV_PY) pudgy_voice.py $(ARGS)

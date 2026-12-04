@@ -966,6 +966,12 @@ class TestInstantWakeSpotterAndVad:
         assert loop_on.run(seconds=0.05) == 0
         assert events == [("open", 2), ("close", 0)]
         assert any("audio: playback keepalive active" in m for _, m in logger.recent_entries())
+        from pudgy.state import read_published_state
+
+        published = read_published_state(tmp_settings.state_json_path)
+        assert published is not None
+        assert published.snapshot.stopping is True
+        assert published.wake_threshold == tmp_settings.wake_threshold
 
         events.clear()
         backend_off = _TrackingBackend(proc=_LiveMicProc(_LiveMicStdout(b"")))

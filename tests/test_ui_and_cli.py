@@ -18,7 +18,7 @@ from pudgy.cli import build_loop, build_parser
 from pudgy.cli import main as cli_main
 from pudgy.config import Phase, Settings
 from pudgy.logging import VoiceLogger
-from pudgy.state import LoopSnapshot, LoopState
+from pudgy.state import LoopSnapshot, LoopState, StatePublisher
 from tests.conftest import FakeAudioBackend
 
 REPO = Path(__file__).resolve().parent.parent
@@ -556,3 +556,85 @@ class TestCliAndHeadlessIsolation:
         )
         assert out.returncode == 0, out.stderr
         assert out.stdout.strip() == "darwin :2 True"
+
+    def test_observe_tail_controller_and_cli_dispatch(
+        self,
+        tmp_settings: Settings,
+        state: LoopState,
+        logger: VoiceLogger,
+    ) -> None:
+        # tail_log_lines returns [] safely when missing, strips date prefix, and filters keys.
+        assert pv_ui.tail_log_lines(tmp_settings.log_path) == []
+        logger.log("run: started (agent=agent:main:voice)")
+        logger.log("WAKE (onnx): 'pudgy_hello' score=0.99")
+        logger.log("noise background line")
+        assert len(pv_ui.tail_log_lines(tmp_settings.log_path, show_all=True)) == 3
+        filtered = pv_ui.tail_log_lines(tmp_settings.log_path, show_all=False)
+        assert len(filtered) == 2
+        assert all("noise" not in ln for ln in filtered)
+
+        # Offline view before state.json exists shows waiting banner & zeroed meter.
+        now = [1000.0]
+        ctl = pv_ui.ObserveController(tmp_settings, stale_seconds=2.0, clock=lambda: now[0])
+        offline_lines = ctl.frame(100, 30)
+        assert "PUDGY OBSERVE (offline)" in offline_lines[0]
+        assert "daemon offline" in "\n".join(offline_lines)
+        assert "q detach" in offline_lines[-1]
+
+        # Live published state renders PID, wake detector, words, reply, and help overlay.
+        state.set_backend("linux ALSA hw:1,0 (sg audio)", "hw:1,0")
+        state.set_phase(Phase.THINK)
+        state.set_wake_detector("onnx:pudgy_hey_okay, pudgy_hello")
+        state.set_wake_words(("hey pudgy", "okay pudgy", "hello pudgy"))
+        state.set_wake_score(0.96)
+        state.set_reply("Hello Jeremy.")
+        pub = StatePublisher(
+            state,
+            tmp_settings.state_json_path,
+            meta={
+                "silence_rms": 0.012,
+                "wake_model_name": "tiny.en",
+                "wake_threshold": 0.8,
+                "vad_enabled": True,
+                "vad_threshold": 0.5,
+            },
+            clock=lambda: now[0],
+        )
+        pub.write_once()
+        live_lines = ctl.frame(110, 30)
+        live_text = "\n".join(live_lines)
+        assert "PUDGY OBSERVE (pid " in live_lines[0]
+        assert "thr 0.80" in live_text
+        assert "last 0.96" in live_text
+        assert "hello pudgy" in live_text
+        assert "Hello Jeremy." in live_text
+
+        ctl.handle("l")
+        assert ctl.show_all is False
+        ctl.handle("?")
+        assert ctl.help_on is True
+        assert "detach" in "\n".join(ctl.frame(100, 30))
+        ctl.handle("q")
+        assert ctl.quit is True
+
+        # Stale state (> stale_seconds) falls back cleanly to offline header.
+        now[0] += 10.0
+        assert "PUDGY OBSERVE (offline)" in ctl.frame(100, 30)[0]
+
+        # CLI `observe` subcommand dispatches without opening audio backends or loop.
+        seen_observe: list[Settings] = []
+
+        def _record_observe(s: Settings) -> int:
+            seen_observe.append(s)
+            return 0
+
+        assert (
+            cli_main(
+                ["observe"],
+                backend_factory=lambda *_: pytest.fail("observe must not build backend"),
+                loop_factory=lambda *_: pytest.fail("observe must not build loop"),
+                observe_entrypoint=_record_observe,
+            )
+            == 0
+        )
+        assert len(seen_observe) == 1

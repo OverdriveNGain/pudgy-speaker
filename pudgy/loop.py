@@ -28,7 +28,7 @@ from pudgy.capture import capture_command, open_followup_window
 from pudgy.config import ChimeDirection, Phase, Settings
 from pudgy.logging import VoiceLogger
 from pudgy.safety import is_affirmative, is_barge_in_stop, is_destructive_command
-from pudgy.state import LoopState
+from pudgy.state import LoopState, StatePublisher
 from pudgy.text import fmt_timing, needs_followup, speakable
 from pudgy.transcribe import Transcriber
 from pudgy.turn import SmartTurnDetector, TurnDetectorProto, resolve_turn_model
@@ -570,6 +570,17 @@ class VoiceLoop:
         """Run the always-on wake/command/reply loop until stopped or mic failure."""
         self.state.set_backend(self.backend.describe(), self.backend.device_name)
         self.state.set_phase(Phase.IDLE)
+        publisher = StatePublisher(
+            self.state,
+            self.settings.state_json_path,
+            meta={
+                "silence_rms": self.settings.silence_rms,
+                "wake_model_name": self.settings.wake_model_name,
+                "wake_threshold": self.settings.wake_threshold,
+                "vad_enabled": self.settings.vad_enabled,
+                "vad_threshold": self.settings.vad_threshold,
+            },
+        ).start()
         if self.settings.audio_keepalive:
             try:
                 if self.backend.open_playback(dither_lsb=self.settings.keepalive_dither):
@@ -583,6 +594,10 @@ class VoiceLoop:
         try:
             return self._run_inner(seconds=seconds, once=once, stop_event=stop_event)
         finally:
+            self.state.set_stopping(True)
+            self.state.set_phase(Phase.STOPPING)
+            with contextlib.suppress(Exception):
+                publisher.stop()
             with contextlib.suppress(Exception):
                 self.backend.close_playback()
 

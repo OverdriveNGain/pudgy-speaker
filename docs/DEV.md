@@ -52,6 +52,7 @@ python3 pudgy_voice.py --backend linux --device auto doctor
 make dev-mock                 # stops any prior loop, then starts offline dashboard
 make dev-mock ARGS="--barge-in"
 make dev                      # stops any prior loop, then starts live dashboard
+make observe                  # attach read-only dashboard to running headless service (SSH)
 python3 pudgy_voice.py --headless --mock-agent
 ```
 
