@@ -165,7 +165,7 @@ class Settings:
     vad_model_path: Path | None = None
     wake_onnx_path: Path | None = None
     wake_active: str | None = None
-    wake_threshold: float = 0.65
+    wake_threshold: float = 0.8
     preroll_seconds: float = 0.30  # audio kept before the level trigger
     buffer_seconds: float = 45.0  # rolling mic buffer (transcribe/chime windows live here)
 
@@ -339,7 +339,7 @@ class Settings:
             vad_model_path=vad_path,
             wake_onnx_path=wake_onnx,
             wake_active=eff_wake_active,
-            wake_threshold=_as_float(pick("wake_threshold", "PUDGY_WAKE_THRESHOLD", 0.65), 0.65),
+            wake_threshold=_as_float(pick("wake_threshold", "PUDGY_WAKE_THRESHOLD", 0.8), 0.8),
             chime_volume=_as_float(pick("chime_volume", "PUDGY_CHIME_VOLUME", 0.6), 0.6),
             wake_model_name=str(pick("wake_model_name", "PUDGY_WAKE_MODEL", "tiny.en")),
             cmd_model_name=str(pick("cmd_model_name", "PUDGY_CMD_MODEL", "base.en")),

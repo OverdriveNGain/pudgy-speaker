@@ -170,7 +170,7 @@ def render(
     help_on: bool = False,
     silence_rms: float = 0.012,
     wake_model_name: str = "tiny.en",
-    wake_threshold: float = 0.65,
+    wake_threshold: float = 0.8,
     vad_enabled: bool = True,
     vad_threshold: float = 0.5,
 ) -> list[str]:

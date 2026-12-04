@@ -187,7 +187,7 @@ Precedence: **CLI flags > `PUDGY_*` env vars (non-empty) > optional repo-root `p
 | `vad_model_path` | `PUDGY_VAD_MODEL` | unset | Custom Silero ONNX path (auto-discovers bundled model when unset) |
 | `wake_onnx_path` | `PUDGY_WAKE_ONNX` | unset | Custom wake `.onnx` file or dir (overrides `models.json` active lookup) |
 | `wake_active` | `PUDGY_WAKE_ACTIVE` | unset | Active ONNX model filename/stem from `models/wake/models.json` (or `"all"`; overridden by `--wake-model`) |
-| `wake_threshold` | `PUDGY_WAKE_THRESHOLD` | `0.65` | ONNX wake classifier threshold (raise for fewer false triggers, lower for more range) |
+| `wake_threshold` | `PUDGY_WAKE_THRESHOLD` | `0.8` | ONNX wake classifier threshold (raise for fewer false triggers, lower for more range) |
 | `chime_volume` | `PUDGY_CHIME_VOLUME` | `0.6` | Chime playback volume (−4.5 dB) |
 | `wake_model_name` | `PUDGY_WAKE_MODEL` | `"tiny.en"` | Whisper model for fallback wake pass (`fast=True`) |
 | `cmd_model_name` | `PUDGY_CMD_MODEL` | `"base.en"` | Whisper model for command & follow-up transcription |
