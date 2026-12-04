@@ -72,13 +72,16 @@ class TestSettingsOverrides:
         assert defaults.vad_threshold == 0.5
         assert defaults.wake_threshold == 0.8
         assert defaults.wake_active is None
+        assert defaults.audio_keepalive is True
+        assert defaults.keepalive_dither == 1
         assert defaults.wake_dir == tmp_path / "state" / "voice" / "wake"
         assert defaults.models_wake_dir == tmp_path / "models" / "wake"
         assert defaults.wake_features_dir == tmp_path / "models" / "wake" / "features"
 
         (tmp_path / "pudgy.toml").write_text(
             "vad_enabled = false\nvad_threshold = 0.65\nwake_threshold = 0.72\n"
-            'wake_active = "pudgy_hey_okay.onnx"\n',
+            'wake_active = "pudgy_hey_okay.onnx"\n'
+            "audio_keepalive = false\nkeepalive_dither = 999\n",
             encoding="utf-8",
         )
         from_toml = Settings.from_env(tmp_path)
@@ -86,16 +89,22 @@ class TestSettingsOverrides:
         assert from_toml.vad_threshold == 0.65
         assert from_toml.wake_threshold == 0.72
         assert from_toml.wake_active == "pudgy_hey_okay.onnx"
+        assert from_toml.audio_keepalive is False
+        assert from_toml.keepalive_dither == 64
 
         monkeypatch.setenv("PUDGY_VAD_ENABLED", "true")
         monkeypatch.setenv("PUDGY_VAD_THRESHOLD", "0.4")
         monkeypatch.setenv("PUDGY_WAKE_THRESHOLD", "0.8")
         monkeypatch.setenv("PUDGY_WAKE_ACTIVE", "pudgy_hey_okay_hello")
+        monkeypatch.setenv("PUDGY_AUDIO_KEEPALIVE", "true")
+        monkeypatch.setenv("PUDGY_KEEPALIVE_DITHER", "0")
         from_env = Settings.from_env(tmp_path)
         assert from_env.vad_enabled is True
         assert from_env.vad_threshold == 0.4
         assert from_env.wake_threshold == 0.8
         assert from_env.wake_active == "pudgy_hey_okay_hello"
+        assert from_env.audio_keepalive is True
+        assert from_env.keepalive_dither == 0
 
         from_cli = Settings.from_env(tmp_path, wake_active="all")
         assert from_cli.wake_active == "all"

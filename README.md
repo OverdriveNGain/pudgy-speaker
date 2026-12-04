@@ -148,6 +148,13 @@ MacBook setup and laptop workflow: **[docs/DEV.md](docs/DEV.md)**.
   | `up` | Single 0.62 s ascending (1046 → 1568 Hz) | Wake confirmed, and each follow-up window opening |
   | `down` | Single 0.62 s descending (1568 → 1046 Hz) | Listening window closed with no speech / cancelled |
   | `ack` | 1.00 s double-pip (1046 Hz × 2) | Overlaps concurrently with `openclaw agent` (`ask_with_ack`) |
+- **Zero Fade-In Playback Keepalive ([pudgy/backends.py](pudgy/backends.py)).**
+  Enabled by default (`audio_keepalive=True`) so USB conference speakerphones
+  (such as the EMEET OfficeCore M1A) do not put their internal speaker amp to
+  sleep and fade-in/clip the start of chimes or TTS. On Linux ALSA it holds a
+  single low-latency `aplay` stream open with inaudible `±keepalive_dither` LSB
+  noise (`~ −90 dBFS`) and splices chimes/TTS directly into it; on macOS it keeps
+  a lightweight `afplay` keepalive stream active in the background.
 
 - **Command Capture & Follow-Up Chain ([pudgy/capture.py](pudgy/capture.py), [pudgy/text.py](pudgy/text.py)).**
   Commands stop on `cmd_end_silence` (1.2 s) unless `needs_more_speech()` detects
@@ -189,6 +196,8 @@ Precedence: **CLI flags > `PUDGY_*` env vars (non-empty) > optional repo-root `p
 | `wake_active` | `PUDGY_WAKE_ACTIVE` | unset | Active ONNX model filename/stem from `models/wake/models.json` (or `"all"`; overridden by `--wake-model`) |
 | `wake_threshold` | `PUDGY_WAKE_THRESHOLD` | `0.8` | ONNX wake classifier threshold (raise for fewer false triggers, lower for more range) |
 | `chime_volume` | `PUDGY_CHIME_VOLUME` | `0.6` | Chime playback volume (−4.5 dB) |
+| `audio_keepalive` | `PUDGY_AUDIO_KEEPALIVE` | `true` | Keep speaker stream warm continuously to prevent amp wake fade-in |
+| `keepalive_dither` | `PUDGY_KEEPALIVE_DITHER` | `1` | 16-bit PCM keepalive dither LSBs (`0` = zeros, `1` ≈ −90 dBFS, clamped `0..64`) |
 | `wake_model_name` | `PUDGY_WAKE_MODEL` | `"tiny.en"` | Whisper model for fallback wake pass (`fast=True`) |
 | `cmd_model_name` | `PUDGY_CMD_MODEL` | `"base.en"` | Whisper model for command & follow-up transcription |
 | `cmd_end_silence` | `PUDGY_CMD_END_SILENCE` | `1.2` | Trailing silence (s) before command decode |

@@ -169,9 +169,11 @@ class Settings:
     preroll_seconds: float = 0.30  # audio kept before the level trigger
     buffer_seconds: float = 45.0  # rolling mic buffer (transcribe/chime windows live here)
 
-    # Chimes
+    # Chimes & playback keepalive (keeps USB speakerphone amp awake)
     chime_ver: str = "v6-single-up"  # bump whenever a chime recipe changes
     chime_volume: float = 0.6  # -4.5 dB, Jeremy 2026-12-02: 20% perceived quieter
+    audio_keepalive: bool = True
+    keepalive_dither: int = 1  # 16-bit LSB amplitude (0 = zeros, 1 ~= -90 dBFS)
     # 2026-12-03: rc recorded for the follow-up cue when chime() itself raised (a
     # player failure still opens the window; the cue is a nicety, the turn is not).
     fup_chime_rc_fail: int = -1
@@ -341,6 +343,11 @@ class Settings:
             wake_active=eff_wake_active,
             wake_threshold=_as_float(pick("wake_threshold", "PUDGY_WAKE_THRESHOLD", 0.8), 0.8),
             chime_volume=_as_float(pick("chime_volume", "PUDGY_CHIME_VOLUME", 0.6), 0.6),
+            audio_keepalive=_as_bool(pick("audio_keepalive", "PUDGY_AUDIO_KEEPALIVE", True), True),
+            keepalive_dither=max(
+                0,
+                min(64, _as_int(pick("keepalive_dither", "PUDGY_KEEPALIVE_DITHER", 1), 1)),
+            ),
             wake_model_name=str(pick("wake_model_name", "PUDGY_WAKE_MODEL", "tiny.en")),
             cmd_model_name=str(pick("cmd_model_name", "PUDGY_CMD_MODEL", "base.en")),
             cmd_end_silence=_as_float(

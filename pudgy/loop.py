@@ -537,6 +537,29 @@ class VoiceLoop:
         """Run the always-on wake/command/reply loop until stopped or mic failure."""
         self.state.set_backend(self.backend.describe(), self.backend.device_name)
         self.state.set_phase(Phase.IDLE)
+        if self.settings.audio_keepalive:
+            try:
+                if self.backend.open_playback(dither_lsb=self.settings.keepalive_dither):
+                    self.logger.log(
+                        "audio: playback keepalive active "
+                        f"(dither={self.settings.keepalive_dither})"
+                    )
+            except Exception as exc:
+                self.logger.log(f"audio: playback keepalive disabled ({exc})")
+
+        try:
+            return self._run_inner(seconds=seconds, once=once, stop_event=stop_event)
+        finally:
+            with contextlib.suppress(Exception):
+                self.backend.close_playback()
+
+    def _run_inner(
+        self,
+        *,
+        seconds: float | None = None,
+        once: bool = False,
+        stop_event: threading.Event | None = None,
+    ) -> int:
         for direction in ("up", "down", "ack"):
             self.chimes.ensure(direction)
 

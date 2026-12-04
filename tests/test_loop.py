@@ -937,3 +937,45 @@ class TestInstantWakeSpotterAndVad:
         loop._wake_spotter = _UnreadySpotter()
         assert loop.run(seconds=0.35) == 0
         assert spoken == ["Fallback ok."]
+
+    def test_run_opens_and_closes_playback_keepalive_according_to_setting(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        events: list[tuple[str, int]] = []
+
+        class _TrackingBackend(FakeAudioBackend):
+            def open_playback(self, *, dither_lsb: int = 1) -> bool:
+                events.append(("open", dither_lsb))
+                return True
+
+            def close_playback(self) -> None:
+                events.append(("close", 0))
+
+        backend = _TrackingBackend(proc=_LiveMicProc(_LiveMicStdout(b"")))
+        loop_on, _, _, _ = _make_loop(
+            replace(tmp_settings, audio_keepalive=True, keepalive_dither=2),
+            logger,
+            state,
+            raw_audio=b"",
+            transcripts=[],
+        )
+        loop_on.backend = backend
+        assert loop_on.run(seconds=0.05) == 0
+        assert events == [("open", 2), ("close", 0)]
+        assert any("audio: playback keepalive active" in m for _, m in logger.recent_entries())
+
+        events.clear()
+        backend_off = _TrackingBackend(proc=_LiveMicProc(_LiveMicStdout(b"")))
+        loop_off, _, _, _ = _make_loop(
+            replace(tmp_settings, audio_keepalive=False),
+            logger,
+            state,
+            raw_audio=b"",
+            transcripts=[],
+        )
+        loop_off.backend = backend_off
+        assert loop_off.run(seconds=0.05) == 0
+        assert events == [("close", 0)]
