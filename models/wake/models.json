@@ -1,13 +1,18 @@
 {
-  "active": "pudgy_hey_okay_hello.onnx",
+  "active": ["pudgy_hey_okay.onnx", "pudgy_hello.onnx"],
   "models": {
-    "pudgy_hey_okay_hello.onnx": {
-      "wake_words": ["hey pudgy", "okay pudgy", "hello pudgy"],
+    "pudgy_hey_okay.onnx": {
+      "wake_words": ["hey pudgy", "okay pudgy"],
       "source": "https://colab.research.google.com/github/amandamarielux/openwakeword_update_sept_2026/blob/main/wakeword_trainer_HA.ipynb#scrollTo=vRXKNP2EF-Ip",
       "date": "2026-12-03"
     },
-    "pudgy_hey_okay.onnx": {
-      "wake_words": ["hey pudgy", "okay pudgy"],
+    "pudgy_hello.onnx": {
+      "wake_words": ["hello pudgy"],
+      "source": "https://colab.research.google.com/github/amandamarielux/openwakeword_update_sept_2026/blob/main/wakeword_trainer_HA.ipynb#scrollTo=vRXKNP2EF-Ip",
+      "date": "2026-12-04"
+    },
+    "pudgy_hey_okay_hello.onnx": {
+      "wake_words": ["hey pudgy", "okay pudgy", "hello pudgy"],
       "source": "https://colab.research.google.com/github/amandamarielux/openwakeword_update_sept_2026/blob/main/wakeword_trainer_HA.ipynb#scrollTo=vRXKNP2EF-Ip",
       "date": "2026-12-03"
     }

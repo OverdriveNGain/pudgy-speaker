@@ -292,10 +292,9 @@ def test_wake_registry_active_selection_and_wake_words(tmp_path: Path) -> None:
 def test_repo_models_wake_manifest_resolves_active_model() -> None:
     repo_wake_dir = Path(__file__).resolve().parent.parent / "models" / "wake"
     reg = load_wake_registry(repo_wake_dir)
-    assert reg.active
+    assert reg.active == ("pudgy_hey_okay.onnx", "pudgy_hello.onnx")
     active_paths = resolve_wake_onnx_models(None, repo_wake_dir)
-    assert len(active_paths) >= 1
+    assert [p.name for p in active_paths] == ["pudgy_hey_okay.onnx", "pudgy_hello.onnx"]
     assert all(path.is_file() for path in active_paths)
     words = wake_words_for_models(active_paths, reg)
-    assert "hey pudgy" in words
-    assert "hello pudgy" in words
+    assert words == ("hey pudgy", "okay pudgy", "hello pudgy")

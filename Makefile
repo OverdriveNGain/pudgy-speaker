@@ -2,37 +2,54 @@ REPO := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 PY   := /usr/bin/python3
 DEV_PY := $(if $(wildcard $(REPO)/.venv/bin/python),$(REPO)/.venv/bin/python,$(PY))
 UNIT := pudgy-voice.service
+LOOP_PID_CMD := ps -eo pid=,args= 2>/dev/null | awk '/[Pp]ython[^ ]* .*[p]udgy_voice\.py/ && !/(doctor|stats|help)( |$$)/ {print $$1}'
 
 .PHONY: help run restart status logs chime stop test lint typecheck check doctor stats dev dev-mock install
 
 help:           ## list Make targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-run:            ## start/restart the headless loop (through systemd)
+run: stop       ## stop prior runs and start/restart the headless systemd loop
 	systemctl --user restart $(UNIT)
 	systemctl --user --no-pager --lines=0 status $(UNIT) | head -5
 
 restart: run    ## alias for run
 
-status:         ## unit state + loop process count
-	systemctl --user --no-pager status $(UNIT) || true
-	@echo "--- loop processes (want exactly 1) ---"
-	@pgrep -af "^$(PY) .*pudgy_voice.py run" || echo "none"
+status:         ## unit state + live loop processes
+	@if command -v systemctl >/dev/null 2>&1; then systemctl --user --no-pager status $(UNIT) || true; fi
+	@echo "--- loop processes ---"
+	@ps -eo pid=,args= 2>/dev/null | awk '/[Pp]ython[^ ]* .*[p]udgy_voice\.py/ && !/(doctor|stats|help)( |$$)/' || true
 
 logs:           ## follow the loop log
 	tail -f $(REPO)/state/voice/listen.log
 
-dev:            ## interactive dev dashboard (local; optional ARGS="--barge-in")
+dev: stop       ## stop prior runs and launch interactive dev dashboard (ARGS="--barge-in")
 	cd $(REPO) && $(DEV_PY) pudgy_voice.py $(ARGS)
 
-dev-mock:       ## interactive dev dashboard with canned agent replies (offline Mac dev)
+dev-mock: stop  ## stop prior runs and launch offline dev dashboard (--mock-agent)
 	cd $(REPO) && $(DEV_PY) pudgy_voice.py --mock-agent $(ARGS)
 
 chime:          ## regenerate + play all cached chimes (down, up, ack)
 	$(DEV_PY) $(REPO)/pudgy_voice.py chime
 
-stop:           ## stop the systemd service
-	systemctl --user stop $(UNIT)
+stop:           ## stop the systemd service and any running pudgy loop process
+	@if command -v systemctl >/dev/null 2>&1; then systemctl --user stop $(UNIT) 2>/dev/null || true; fi
+	@pids=$$($(LOOP_PID_CMD)); \
+	if [ -n "$$pids" ]; then \
+		echo "Stopping existing pudgy loop process(es): $$pids"; \
+		kill $$pids 2>/dev/null || true; \
+		i=0; while [ $$i -lt 10 ]; do \
+			still=$$($(LOOP_PID_CMD)); \
+			[ -z "$$still" ] && break; \
+			sleep 0.2; \
+			i=$$((i + 1)); \
+		done; \
+		still=$$($(LOOP_PID_CMD)); \
+		if [ -n "$$still" ]; then \
+			echo "Force killing remaining pudgy loop process(es): $$still"; \
+			kill -9 $$still 2>/dev/null || true; \
+		fi; \
+	fi
 
 test:           ## hermetic unit tests (no mic, no audio)
 	cd $(REPO) && $(DEV_PY) -m pytest

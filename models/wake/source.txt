@@ -1,6 +1,9 @@
 Registry: models.json (all .onnx models live in models/wake/ and list their wake words there)
 Trained with: https://colab.research.google.com/github/amandamarielux/openwakeword_update_sept_2026/blob/main/wakeword_trainer_HA.ipynb#scrollTo=vRXKNP2EF-Ip
 
-Registered models (2026-12-03):
-- pudgy_hey_okay_hello.onnx -> hey pudgy, okay pudgy, hello pudgy (default active)
-- pudgy_hey_okay.onnx       -> hey pudgy, okay pudgy
+Default active models (run in parallel): pudgy_hey_okay.onnx + pudgy_hello.onnx
+
+Registered models:
+- pudgy_hey_okay.onnx       -> hey pudgy, okay pudgy (2026-12-03, active)
+- pudgy_hello.onnx          -> hello pudgy (2026-12-04, active)
+- pudgy_hey_okay_hello.onnx -> hey pudgy, okay pudgy, hello pudgy (2026-12-03, inactive)

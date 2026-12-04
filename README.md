@@ -65,12 +65,12 @@ Installed on `amon-server` as `~/.config/systemd/user/pudgy-voice.service`
 make help        # list all Make targets
 make doctor      # preflight checks (Python, packages, audio, VAD, wake ONNX, TTS, chimes)
 make stats       # summarize listen.log(.1) wake hit rate, latencies, and top rejections
-make run         # restart the headless systemd unit
+make run         # stop prior loops/unit and restart the headless systemd unit
 make status      # systemd unit status + live process count
-make stop        # stop the systemd unit
+make stop        # stop the systemd unit and any running pudgy loop process
 make logs        # tail state/voice/listen.log
-make dev         # interactive terminal dashboard (local foreground; ARGS="--barge-in")
-make dev-mock    # interactive terminal dashboard offline (--mock-agent)
+make dev         # stop prior loops and launch interactive dashboard (ARGS="--barge-in")
+make dev-mock    # stop prior loops and launch offline dashboard (--mock-agent)
 make chime       # delete, re-render, and play all cached chimes (down, up, ack)
 make test        # hermetic pytest suite (no mic or audio hardware needed)
 make check       # ruff lint + mypy --strict + pytest
@@ -132,8 +132,8 @@ MacBook setup and laptop workflow: **[docs/DEV.md](docs/DEV.md)**.
   in [models/wake/models.json](models/wake/models.json) (provenance in
   [models/wake/source.txt](models/wake/source.txt)). Which model is active comes
   from config (`--wake-model` / `PUDGY_WAKE_ACTIVE` / `pudgy.toml` `wake_active` /
-  `models.json` `"active"`, currently `pudgy_hey_okay_hello.onnx` for *"hey
-  pudgy"* / *"okay pudgy"* / *"hello pudgy"*). Audio streams in 80 ms frames
+  `models.json` `"active"`, currently `["pudgy_hey_okay.onnx", "pudgy_hello.onnx"]`
+  in parallel for *"hey pudgy"* / *"okay pudgy"* / *"hello pudgy"*). Audio streams in 80 ms frames
   through bundled Apache-2.0 feature extractors in
   [models/wake/features/](models/wake/features) using `onnxruntime` + `numpy`
   with **zero extra pip packages** needed. On hit, it chimes immediately without

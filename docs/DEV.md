@@ -22,7 +22,7 @@ pip install -e ".[dev]" onnxruntime
 
 *(What's already included without extra steps:)*
 - **Smart Voice Filter (Silero VAD) & Smart Turn v3.2:** Silero VAD is bundled inside `faster-whisper`; Smart Turn v3.2 prosody endpointing (`smart-turn-v3.2-cpu.onnx`) is tracked under [models/turn/](../models/turn), and both are on by default.
-- **Instant Wake (`models/wake/models.json`):** all `.onnx` classifiers live in [models/wake/](../models/wake) alongside [models/wake/models.json](../models/wake/models.json) (which maps each model to its valid wake words and sets the default active model `pudgy_hey_okay_hello.onnx` for *"hey pudgy"*, *"okay pudgy"*, *"hello pudgy"*). Switch models via `--wake-model <name>`, `PUDGY_WAKE_ACTIVE`, or `wake_active` in `pudgy.toml` (displayed live in `make dev` / `make dev-mock`). Shared feature extractors live in [models/wake/features/](../models/wake/features).
+- **Instant Wake (`models/wake/models.json`):** all `.onnx` classifiers live in [models/wake/](../models/wake) alongside [models/wake/models.json](../models/wake/models.json) (which maps each model to its valid wake words and runs `pudgy_hey_okay.onnx` + `pudgy_hello.onnx` in parallel by default for *"hey pudgy"*, *"okay pudgy"*, *"hello pudgy"*). Switch models via `--wake-model <name>`, `PUDGY_WAKE_ACTIVE`, or `wake_active` in `pudgy.toml` (displayed live in `make dev` / `make dev-mock`). Shared feature extractors live in [models/wake/features/](../models/wake/features).
 - **Chimes & keepalive:** `up`, `down`, and `ack` auto-render locally into `state/voice/chime-*.wav` via `ffmpeg`; `audio_keepalive = true` keeps USB speakerphones (EMEET M1A) warm so chimes/TTS don't fade in at the start.
 - **Piper voice (optional on Mac):** if `state/voice/piper/en_US-ryan-medium.onnx` + `piper` aren't installed locally, Pudgy automatically falls back to macOS `/usr/bin/say` (interruptible when `--barge-in` or `q` is used). `faster-whisper` downloads `tiny.en` and `base.en` once on first run (`~/.cache/huggingface`).
 - **`nest_say.py`:** optional OpenClaw workspace helper; missing it simply logs one `translate skipped:` line and proceeds cleanly in English.
@@ -49,9 +49,9 @@ python3 pudgy_voice.py --backend linux --device auto doctor
 ## 3. Iterate locally (`make dev-mock` / `make dev`)
 
 ```bash
-make dev-mock                 # offline dashboard with canned agent replies
+make dev-mock                 # stops any prior loop, then starts offline dashboard
 make dev-mock ARGS="--barge-in"
-make dev                      # interactive dashboard calling real `openclaw`
+make dev                      # stops any prior loop, then starts live dashboard
 python3 pudgy_voice.py --headless --mock-agent
 ```
 
