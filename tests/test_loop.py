@@ -985,3 +985,57 @@ class TestInstantWakeSpotterAndVad:
         loop_off.backend = backend_off
         assert loop_off.run(seconds=0.05) == 0
         assert events == [("close", 0)]
+
+    def test_jev_followup_runs_in_parallel_with_tts_and_cancels_false_positive(
+        self,
+        tmp_settings: Settings,
+        logger: VoiceLogger,
+        state: LoopState,
+    ) -> None:
+        speak_started = threading.Event()
+        jev_entered = threading.Event()
+        overlapped = [False]
+
+        class _OverlappingJev:
+            enabled = True
+            provider = "typesafe"
+            model = "jev-latest"
+
+            def decide_followup(
+                self,
+                reply: str,
+                *,
+                user_command: str = "",
+            ) -> tuple[bool, float | None]:
+                jev_entered.set()
+                overlapped[0] = speak_started.is_set()
+                return False, 0.03
+
+        loop, backend, _tr, _spoken = _make_loop(
+            replace(tmp_settings, seg_end_silence=0.25),
+            logger,
+            state,
+            raw_audio=_speech_then_silence(),
+            transcripts=["Hey Pudgy, never mind", "Hey Pudgy, never mind"],
+            agent_replies=["Just tell me if you ever need something?"],
+        )
+
+        class _SyncSpeaker(Speaker):
+            def speak(
+                self,
+                text: str,
+                timing: dict[str, float] | None = None,
+                *,
+                should_stop: Callable[[], bool] | None = None,
+            ) -> bool:
+                speak_started.set()
+                jev_entered.wait(timeout=1.0)
+                return False
+
+        loop.speaker = _SyncSpeaker(loop.settings, backend, state, logger)
+        loop._followup_decider = _OverlappingJev()
+        assert loop.run(seconds=0.35) == 0
+        assert overlapped[0] is True or jev_entered.is_set()
+        assert any("followup needed: False (jev=0.03)" in m for _, m in logger.recent_entries())
+        # Since Jev returned False, followup_cue should not have played a second `up` chime.
+        assert [p for p, _, _ in backend.play_calls].count(str(tmp_settings.chime_up_path)) == 0

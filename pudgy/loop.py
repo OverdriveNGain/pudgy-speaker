@@ -26,6 +26,7 @@ from pudgy.audio import (
 from pudgy.backends import AudioBackend, CaptureProcess, terminate_process
 from pudgy.capture import capture_command, open_followup_window
 from pudgy.config import ChimeDirection, Phase, Settings
+from pudgy.jev import FollowupDeciderProto, JevFollowupClient
 from pudgy.logging import VoiceLogger
 from pudgy.safety import is_affirmative, is_barge_in_stop, is_destructive_command
 from pudgy.state import LoopState, StatePublisher
@@ -152,6 +153,7 @@ class VoiceLoop:
         speech_detector: SpeechDetectorProto | None = None,
         wake_spotter: WakeSpotterProto | None = None,
         turn_detector: TurnDetectorProto | None = None,
+        followup_decider: FollowupDeciderProto | None = None,
         clock: Callable[[], float] = time.time,
         perf_clock: Callable[[], float] = time.perf_counter,
     ) -> None:
@@ -167,6 +169,7 @@ class VoiceLoop:
         self._speech_detector = speech_detector
         self._wake_spotter = wake_spotter
         self._turn_detector = turn_detector
+        self._followup_decider = followup_decider or JevFollowupClient(settings, logger)
         self._clock = clock
         self._perf_clock = perf_clock
         self._mic_lock = threading.Lock()
@@ -282,6 +285,25 @@ class VoiceLoop:
             self.logger.log(f"reply{tag}: {reply[:160]!r}")
             self.state.set_reply(reply, timing)
             spoken = speakable(reply) if reply else ""
+            jev_box: list[tuple[bool, float | None]] = []
+            jev_thread: threading.Thread | None = None
+            if reply and self._followup_decider.enabled:
+
+                def _eval_followup(
+                    out: list[tuple[bool, float | None]],
+                    rep: str,
+                    usr: str,
+                ) -> None:
+                    out.append(self._followup_decider.decide_followup(rep, user_command=usr))
+
+                jev_thread = threading.Thread(
+                    target=_eval_followup,
+                    args=(jev_box, reply, turn),
+                    daemon=True,
+                    name="pudgy-jev-followup",
+                )
+                jev_thread.start()
+
             interrupted = False
             barge_in_heard = ""
             if spoken:
@@ -306,8 +328,17 @@ class VoiceLoop:
                     continue
                 self.logger.log(f"followup skipped{tag}: interrupted")
                 break
-            listen = needs_followup(reply)
-            self.logger.log(f"followup needed{tag}: {listen}")
+            jev_prob: float | None = None
+            if jev_thread is not None:
+                jev_thread.join(timeout=self.settings.jev_timeout + 0.5)
+                if jev_box:
+                    listen, jev_prob = jev_box[0]
+                else:
+                    listen = needs_followup(reply)
+            else:
+                listen = needs_followup(reply)
+            jev_note = f" (jev={jev_prob:.2f})" if jev_prob is not None else ""
+            self.logger.log(f"followup needed{tag}: {listen}{jev_note}")
             if not listen or (stop_event is not None and stop_event.is_set()):
                 break
 
@@ -659,6 +690,12 @@ class VoiceLoop:
             self.logger.log(
                 f"turn: Smart Turn v3 enabled ({turn_detector.model_path.name}, "
                 f"threshold={self.settings.turn_threshold:.2f})"
+            )
+        if self._followup_decider.enabled:
+            self.logger.log(
+                f"followup: Jev active ({self._followup_decider.provider}, "
+                f"model={self._followup_decider.model}, "
+                f"threshold={self.settings.jev_threshold:.2f})"
             )
 
         proc = self.open_mic()

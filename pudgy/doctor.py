@@ -13,6 +13,7 @@ from typing import Literal
 from pudgy.audio import discover_bundled_silero_vad, is_pcm_wav
 from pudgy.backends import AudioBackend, BackendError
 from pudgy.config import Settings
+from pudgy.jev import DEFAULT_OPENROUTER_MODEL, DEFAULT_TYPESAFE_MODEL
 from pudgy.turn import resolve_turn_model
 from pudgy.wake import (
     load_wake_registry,
@@ -259,6 +260,24 @@ def run_doctor(
                         tr_path or f"{tr_tokens[0]} not on PATH",
                     )
                 )
+
+    if not settings.jev_enabled or settings.mock_agent:
+        reason = "disabled (--mock-agent)" if settings.mock_agent else "disabled (local rules)"
+        results.append(CheckResult("followup:jev", "ok", reason))
+    elif settings.typesafe_api_key:
+        model = settings.jev_model or DEFAULT_TYPESAFE_MODEL
+        results.append(CheckResult("followup:jev", "ok", f"typesafe ({model})"))
+    elif settings.openrouter_api_key:
+        model = settings.jev_model or DEFAULT_OPENROUTER_MODEL
+        results.append(CheckResult("followup:jev", "ok", f"openrouter ({model})"))
+    else:
+        results.append(
+            CheckResult(
+                "followup:jev",
+                "ok",
+                "local rules (set TYPESAFE_API_KEY or OPENROUTER_API_KEY for Jev)",
+            )
+        )
 
     chime_paths = (
         ("up", settings.chime_up_path),

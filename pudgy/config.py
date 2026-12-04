@@ -224,6 +224,15 @@ class Settings:
     mock_agent: bool = False
     agent_timeout: float = 180.0
 
+    # TypeSafe AI Jev follow-up decider (auto-uses TYPESAFE_API_KEY or OPENROUTER_API_KEY)
+    jev_enabled: bool = True
+    jev_model: str | None = None
+    jev_url: str | None = None
+    jev_threshold: float = 0.5
+    jev_timeout: float = 3.0
+    typesafe_api_key: str | None = None
+    openrouter_api_key: str | None = None
+
     # Heard-but-not-woken notifier (Jeremy 2026-12-03, review P0-1)
     notify_chat_id: str = "726163413"
     notify_min_speech: float = 2.5  # shorter blips are not worth a message
@@ -314,6 +323,15 @@ class Settings:
         raw_turn_model = pick("turn_model_path", "PUDGY_TURN_MODEL", None)
         turn_model = Path(str(raw_turn_model)).expanduser() if raw_turn_model else None
 
+        raw_jev_model = pick("jev_model", "PUDGY_JEV_MODEL", None)
+        jev_model = str(raw_jev_model).strip() or None if raw_jev_model else None
+
+        raw_jev_url = pick("jev_url", "PUDGY_JEV_URL", None)
+        jev_url = str(raw_jev_url).strip() or None if raw_jev_url else None
+
+        typesafe_api_key = (os.environ.get("TYPESAFE_API_KEY") or "").strip() or None
+        openrouter_api_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip() or None
+
         raw_wake_active = (
             wake_active
             if wake_active is not None
@@ -391,4 +409,11 @@ class Settings:
             agent_cmd_template=agent_cmd
             or str(pick("agent_cmd_template", "PUDGY_AGENT_CMD", DEFAULT_AGENT_CMD)),
             mock_agent=bool(mock_agent),
+            jev_enabled=_as_bool(pick("jev_enabled", "PUDGY_JEV_ENABLED", True), True),
+            jev_model=jev_model,
+            jev_url=jev_url,
+            jev_threshold=_as_float(pick("jev_threshold", "PUDGY_JEV_THRESHOLD", 0.5), 0.5),
+            jev_timeout=max(0.2, _as_float(pick("jev_timeout", "PUDGY_JEV_TIMEOUT", 3.0), 3.0)),
+            typesafe_api_key=typesafe_api_key,
+            openrouter_api_key=openrouter_api_key,
         )

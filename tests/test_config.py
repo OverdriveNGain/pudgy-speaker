@@ -67,6 +67,8 @@ class TestSettingsOverrides:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         defaults = Settings.from_env(tmp_path)
         assert defaults.vad_enabled is True
         assert defaults.vad_threshold == 0.5
@@ -78,6 +80,10 @@ class TestSettingsOverrides:
         assert defaults.turn_threshold == 0.5
         assert defaults.turn_pause_check == 0.55
         assert defaults.turn_model_path is None
+        assert defaults.jev_enabled is True
+        assert defaults.jev_threshold == 0.5
+        assert defaults.typesafe_api_key is None
+        assert defaults.openrouter_api_key is None
         assert defaults.wake_dir == tmp_path / "state" / "voice" / "wake"
         assert defaults.models_wake_dir == tmp_path / "models" / "wake"
         assert defaults.wake_features_dir == tmp_path / "models" / "wake" / "features"
@@ -112,6 +118,11 @@ class TestSettingsOverrides:
         monkeypatch.setenv("PUDGY_TURN_THRESHOLD", "0.75")
         monkeypatch.setenv("PUDGY_TURN_PAUSE_CHECK", "0.60")
         monkeypatch.setenv("PUDGY_TURN_MODEL", str(tmp_path / "custom-turn.onnx"))
+        monkeypatch.setenv("PUDGY_JEV_ENABLED", "true")
+        monkeypatch.setenv("PUDGY_JEV_MODEL", "jev-1.14.0")
+        monkeypatch.setenv("PUDGY_JEV_THRESHOLD", "0.65")
+        monkeypatch.setenv("TYPESAFE_API_KEY", "ts-test-key")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
         from_env = Settings.from_env(tmp_path)
         assert from_env.vad_enabled is True
         assert from_env.vad_threshold == 0.4
@@ -123,6 +134,11 @@ class TestSettingsOverrides:
         assert from_env.turn_threshold == 0.75
         assert from_env.turn_pause_check == 0.60
         assert from_env.turn_model_path == (tmp_path / "custom-turn.onnx").resolve()
+        assert from_env.jev_enabled is True
+        assert from_env.jev_model == "jev-1.14.0"
+        assert from_env.jev_threshold == 0.65
+        assert from_env.typesafe_api_key == "ts-test-key"
+        assert from_env.openrouter_api_key == "or-test-key"
 
         from_cli = Settings.from_env(tmp_path, wake_active="all")
         assert from_cli.wake_active == "all"

@@ -244,3 +244,30 @@ class TestDoctor:
         )
         assert rc_bad == 1
         assert "[FAIL] turn:smart-turn" in rep_bad
+
+    def test_doctor_reports_jev_provider_without_leaking_keys(
+        self, tmp_settings: Settings
+    ) -> None:
+        for cfg, expected in (
+            (
+                replace(tmp_settings, mock_agent=False, typesafe_api_key="super-secret-ts"),
+                "typesafe",
+            ),
+            (
+                replace(tmp_settings, mock_agent=False, openrouter_api_key="super-secret-or"),
+                "openrouter",
+            ),
+            (replace(tmp_settings, mock_agent=False, jev_enabled=False), "disabled"),
+            (replace(tmp_settings, mock_agent=False), "local rules"),
+        ):
+            rep, _ = format_doctor_report(
+                run_doctor(
+                    cfg,
+                    DarwinBackend(),
+                    which=lambda name: f"/usr/bin/{name}",
+                    module_exists=lambda _: True,
+                )
+            )
+            assert "[OK]   followup:jev" in rep
+            assert expected in rep
+            assert "super-secret" not in rep

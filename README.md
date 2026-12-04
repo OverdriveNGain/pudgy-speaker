@@ -65,7 +65,8 @@ Installed on `amon-server` as `~/.config/systemd/user/pudgy-voice.service`
 make help        # list all Make targets
 make doctor      # preflight checks (Python, packages, audio, VAD, wake ONNX, TTS, chimes)
 make stats       # summarize listen.log(.1) wake hit rate, latencies, and top rejections
-make run         # stop prior loops/unit and restart the headless systemd unit
+make check-api-key # verify TYPESAFE_API_KEY or OPENROUTER_API_KEY is configured for systemd
+make run         # verify Jev API key in systemd, stop prior loops/unit, and restart headless unit
 make status      # systemd unit status + live process count
 make stop        # stop the systemd unit and any running pudgy loop process
 make logs        # tail state/voice/listen.log
@@ -177,8 +178,12 @@ MacBook setup and laptop workflow: **[docs/DEV.md](docs/DEV.md)**.
      hesitation phrases (*"hold on"*, *"let's see"*, *"you know"*), resets the
      extension budget whenever you resume speaking, and cancels filler-only noise
      (`is_filler_only()`). Empty wake captures give up at `cmd_empty_max` = 2.0 s.
-  Replies ending with `?` (or matching `FOLLOWUP_PHRASES`) chime `up` and open a
-  4 s follow-up window.
+  Replies are evaluated for follow-up either by **TypeSafe AI Jev** (`Noul` yes/no
+  model over `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY`, running concurrently
+  with TTS playback for zero added latency) or automatically by the local
+  `needs_followup()` fallback (opening a 4 s `up` window only for questions /
+  active prompts, never passive sign-offs like *"Just say the word when you need
+  something"*).
 - **Pipelined TTS, Safety, & Barge-In ([pudgy/tts.py](pudgy/tts.py), [pudgy/safety.py](pudgy/safety.py), [pudgy/loop.py](pudgy/loop.py)).**
   - Multi-sentence English replies render sentence `i+1` with Piper concurrently
     while playing sentence `i` cleanly interruptibly. Fallback chain: Piper →
@@ -229,6 +234,10 @@ Precedence: **CLI flags > `PUDGY_*` env vars (non-empty) > optional repo-root `p
 | `translate_cmd` | `PUDGY_TRANSLATE_CMD` | unset | External translation CLI template (supports `{text}`) |
 | `agent_key` | `PUDGY_AGENT_SESSION` | `"agent:main:voice"` | OpenClaw session key (`{session}`) |
 | `agent_cmd_template` | `PUDGY_AGENT_CMD` | `openclaw agent --session-key {session} --message {message} --json` | Agent command template |
+| `jev_enabled` | `PUDGY_JEV_ENABLED` | `true` | Use TypeSafe Jev for `needs_followup` when an API key is exported |
+| `jev_model` | `PUDGY_JEV_MODEL` | unset | Jev model override (default: `jev-latest` or `typesafe/jev-latest`) |
+| `jev_threshold` | `PUDGY_JEV_THRESHOLD` | `0.5` | Jev `noul` probability cutoff (`0..1`) for opening a follow-up window |
+| `typesafe_api_key` / `openrouter_api_key` | `TYPESAFE_API_KEY` / `OPENROUTER_API_KEY` | unset | Optional env-only API key (native TypeSafe or OpenRouter) for Jev |
 
 ---
 

@@ -119,10 +119,7 @@ FOLLOWUP_PHRASES: tuple[str, ...] = (
     "should i",
     "shall i",
     "want me to",
-    "anything else",
-    "let me know",
     "tell me",
-    "say the word",
     "what time",
     "which one",
     "how many",
@@ -131,6 +128,18 @@ FOLLOWUP_PHRASES: tuple[str, ...] = (
     "can you tell me",
     "what should",
     "when should",
+)
+
+# Polite closing/sign-off phrases that indicate availability later, not an immediate prompt.
+SIGNOFF_PHRASES: tuple[str, ...] = (
+    "say the word",
+    "when you need",
+    "whenever you need",
+    "if you need anything",
+    "if you need something",
+    "if you need more",
+    "if you need help",
+    "if you need me",
 )
 
 
@@ -180,6 +189,8 @@ def needs_followup(text: str | None) -> bool:
         return False
     if "?" in t[-120:]:
         return True
+    if any(p in t for p in SIGNOFF_PHRASES):
+        return False
     return any(p in t for p in FOLLOWUP_PHRASES)
 
 
